@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>تعليق صوتي Gemini</title>
+<style>
+  :root {
+    --bg: #0F172A; --card: #1E293B; --line: #334155; --text: #E2E8F0;
+    --muted: #94A3B8; --accent: #F2B84B; --accent-ink: #1B1405; --ok: #4ADE80; --err: #F87171;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font-family: system-ui, "Noto Sans Arabic", sans-serif; font-size: 16px; }
+  header { padding: 20px 16px 8px; }
+  h1 { margin: 0; font-size: 22px; }
+  header p { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+  main { padding: 8px 16px 40px; display: grid; gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 16px; display: flex; gap: 8px; align-items: center; }
+  .num { background: var(--accent); color: var(--accent-ink); border-radius: 50%; width: 24px; height: 24px;
+         display: inline-grid; place-items: center; font-size: 13px; font-weight: 700; }
+  label { display: block; color: var(--muted); font-size: 13px; margin: 10px 0 4px; }
+  input, select, textarea {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 11px 12px; font: inherit; }
+  textarea { min-height: 180px; resize: vertical; line-height: 1.7; }
+  input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); border-color: transparent; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > * { flex: 1; }
+  button {
+    border: 1px solid var(--line); background: var(--bg); color: var(--text); border-radius: 10px;
+    padding: 11px 14px; font: inherit; font-size: 15px; }
+  button:active { transform: scale(.98); }
+  button.primary { background: var(--accent); color: var(--accent-ink); border: 0; font-weight: 700;
+                   font-size: 17px; padding: 15px; width: 100%; }
+  button.primary:disabled { opacity: .5; }
+  button.small { flex: 0 0 auto; padding: 9px 12px; font-size: 14px; }
+  details summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; justify-content: space-between; }
+  details summary::after { content: "▾"; color: var(--muted); }
+  details[open] summary::after { content: "▴"; }
+  .hint { color: var(--muted); font-size: 12.5px; margin-top: 6px; line-height: 1.6; }
+  .file { color: var(--ok); font-size: 14px; margin-top: 8px; word-break: break-all; }
+  .stats { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  .bar { height: 8px; background: var(--card); border-radius: 99px; overflow: hidden; border: 1px solid var(--line); }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+  #log { background: #020617; border-radius: 10px; padding: 10px; font: 12px/1.6 monospace;
+         max-height: 220px; overflow: auto; white-space: pre-wrap; direction: ltr; text-align: left; color: #CBD5E1; }
+  #result { display: none; }
+  #result .ok { color: var(--ok); font-weight: 700; margin-bottom: 8px; }
+  #result .path { color: var(--muted); font-size: 13px; margin: 2px 0 10px; word-break: break-all; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+  .eye { flex: 0 0 auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎙️ تعليق صوتي Gemini</h1>
+  <p>اختر الفيديو، ضع النص، واضغط ابدأ.</p>
+</header>
+
+<main>
+  <details class="card" id="settingsCard">
+    <summary>⚙️ الإعدادات</summary>
+    <label for="key">مفتاح API</label>
+    <div class="row">
+      <input id="key" type="password" autocomplete="off" placeholder="الصق مفتاحك من aistudio.google.com">
+      <button class="small eye" id="eye" type="button">إظهار</button>
+    </div>
+
+    <label for="voice">الصوت</label>
+    <select id="voice">
+      <option>Kore</option><option>Puck</option><option>Charon</option><option>Aoede</option>
+      <option>Fenrir</option><option>Leda</option><option>Orus</option><option>Zephyr</option>
+    </select>
+
+    <label for="model">النموذج</label>
+    <select id="model">
+      <option>gemini-3.1-flash-tts-preview</option>
+      <option>gemini-2.5-flash-preview-tts</option>
+      <option>gemini-2.5-pro-preview-tts</option>
+    </select>
+
+    <label for="style">أسلوب القراءة</label>
+    <input id="style">
+
+    <label for="chunk">حجم الجزء (حرف)</label>
+    <input id="chunk" type="number" min="300" max="5000" step="100" inputmode="numeric">
+    <div class="hint">أكبر = طلبات أقل من رصيدك اليومي. أصغر = أخطاء انقطاع أقل.</div>
+
+    <button id="save" type="button" style="margin-top:12px;width:100%">حفظ الإعدادات</button>
+  </details>
+
+  <section class="card">
+    <h2><span class="num">1</span> الفيديو <small style="color:var(--muted);font-weight:400">(اختياري)</small></h2>
+    <div class="row">
+      <button id="pickVideo" type="button">🎬 اختيار فيديو</button>
+      <button id="clearVideo" type="button" class="small" style="display:none">✕</button>
+    </div>
+    <div class="file" id="videoName"></div>
+    <div class="hint">بدون فيديو يُنتج ملف الصوت فقط. يمكنك أيضًا مشاركة فيديو من المعرض إلى هذا التطبيق.</div>
+  </section>
+
+  <section class="card">
+    <h2><span class="num">2</span> نص التعليق</h2>
+    <textarea id="text" placeholder="الصق هنا الكلام الذي سيُقرأ في الفيديو…"></textarea>
+    <div class="row" style="margin-top:8px">
+      <button id="pickText" type="button">📄 تحميل ملف نص</button>
+      <button id="clearText" type="button" class="small">مسح</button>
+    </div>
+    <div class="stats" id="stats"></div>
+  </section>
+
+  <button class="primary" id="start" type="button">3) ابدأ التعليق الصوتي</button>
+
+  <div class="bar"><div id="bar"></div></div>
+
+  <section class="card" id="result">
+    <div class="ok">✓ تم بنجاح</div>
+    <div id="videoBlock">
+      <div>🎬 الفيديو مع التعليق</div>
+      <div class="path" id="videoPath"></div>
+      <div class="grid2">
+        <button type="button" onclick="Android.openVideo()">تشغيل</button>
+        <button type="button" onclick="Android.shareVideo()">مشاركة</button>
+      </div>
+    </div>
+    <div>🎧 الصوت وحده (M4A)</div>
+    <div class="path" id="audioPath"></div>
+    <div class="grid2">
+      <button type="button" onclick="Android.openAudio()">تشغيل</button>
+      <button type="button" onclick="Android.shareAudio()">مشاركة</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>السجل</h2>
+    <div id="log">جاهز.</div>
+  </section>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const DEFAULTS = {
+    key: "", voice: "Kore", model: "gemini-3.1-flash-tts-preview",
+    style: "اقرأ النص التالي بالعربية بصوت واضح وهادئ ونبرة شرح احترافية:", chunk: 2000
+  };
+
+  function loadSettings() {
+    let s = {};
+    try { s = JSON.parse(Android.loadSettings() || "{}"); } catch (e) {}
+    s = Object.assign({}, DEFAULTS, s);
+    $("key").value = s.key; $("voice").value = s.voice; $("model").value = s.model;
+    $("style").value = s.style; $("chunk").value = s.chunk;
+    if (!s.key) $("settingsCard").open = true;
+    updateStats();
+  }
+
+  function readSettings() {
+    let chunk = parseInt($("chunk").value, 10);
+    if (!(chunk >= 300)) chunk = 2000;
+    chunk = Math.min(5000, chunk);
+    return { key: $("key").value.trim(), voice: $("voice").value, model: $("model").value,
+             style: $("style").value.trim() || DEFAULTS.style, chunk };
+  }
+
+  function saveSettings(quiet) {
+    Android.saveSettings(JSON.stringify(readSettings()));
+    if (!quiet) { onLog("✓ حُفظت الإعدادات."); $("settingsCard").open = false; }
+  }
+
+  function updateStats() {
+    const t = $("text").value.trim();
+    if (!t) { $("stats").textContent = ""; return; }
+    const words = t.split(/\s+/).length;
+    const parts = Math.max(1, Math.ceil(t.length / readSettings().chunk));
+    const mins = (words / 130).toFixed(1);
+    $("stats").textContent = `${words} كلمة • حوالي ${mins} دقيقة كلام • ≈ ${parts} طلب`;
+  }
+
+  // ---- تُستدعى من التطبيق
+  function onVideoPicked(name) { $("videoName").textContent = "✓ " + name; $("clearVideo").style.display = ""; }
+  function onTextLoaded(t) { $("text").value = t; updateStats(); }
+  function onLog(m) {
+    const l = $("log");
+    l.textContent += (l.textContent ? "\n" : "") + m;
+    l.scrollTop = l.scrollHeight;
+  }
+  function onProgress(p) { $("bar").style.width = p + "%"; }
+  function onDone(r) {
+    $("start").disabled = false;
+    $("start").textContent = "3) ابدأ التعليق الصوتي";
+    $("audioPath").textContent = r.audio;
+    $("videoBlock").style.display = r.video ? "" : "none";
+    if (r.video) $("videoPath").textContent = r.video;
+    $("result").style.display = "block";
+    $("result").scrollIntoView({ behavior: "smooth" });
+  }
+  function onError(m) {
+    $("start").disabled = false;
+    $("start").textContent = "3) ابدأ التعليق الصوتي";
+    alert("خطأ:\n" + m);
+  }
+
+  // ---- الأزرار
+  $("eye").onclick = () => {
+    const k = $("key"); const show = k.type === "password";
+    k.type = show ? "text" : "password"; $("eye").textContent = show ? "إخفاء" : "إظهار";
+  };
+  $("save").onclick = () => saveSettings(false);
+  $("pickVideo").onclick = () => Android.pickVideo();
+  $("clearVideo").onclick = () => { Android.clearVideo(); $("videoName").textContent = ""; $("clearVideo").style.display = "none"; };
+  $("pickText").onclick = () => Android.pickText();
+  $("clearText").onclick = () => { $("text").value = ""; updateStats(); };
+  $("text").oninput = updateStats;
+  $("chunk").oninput = updateStats;
+
+  $("start").onclick = () => {
+    const s = readSettings();
+    const text = $("text").value.trim();
+    if (!s.key) { $("settingsCard").open = true; return alert("ضع مفتاح API في الإعدادات أولًا."); }
+    if (!text) return alert("اكتب نص التعليق أو حمّله من ملف.");
+    saveSettings(true);
+    $("result").style.display = "none";
+    $("log").textContent = "";
+    onProgress(3);
+    $("start").disabled = true;
+    $("start").textContent = "جارٍ العمل… لا تغلق التطبيق";
+    Android.start(JSON.stringify(Object.assign({ text }, s)));
+  };
+
+  loadSettings();
+</script>
+</body>
+</html>
