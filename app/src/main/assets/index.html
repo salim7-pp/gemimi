@@ -59,6 +59,11 @@
   .key.current { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
   .key-top { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
   .key-name { font-weight: 700; font-size: 15px; }
+  .key-stats { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 13px; margin: -2px 0 8px; color: var(--muted); }
+  .key-stats b { font-weight: 700; }
+  .key-stats .s-ok b { color: var(--ok); }
+  .key-stats .s-fail b { color: var(--err); }
+  .key-stats .s-rej b { color: #FBBF24; }
   .chip { font-size: 12px; padding: 3px 9px; border-radius: 99px; background: #1E293B; color: var(--muted);
           border: 1px solid var(--line); white-space: nowrap; }
   .chip.ok { color: var(--ok); border-color: #166534; background: #052E16; }
@@ -118,6 +123,12 @@
     <label for="chunk">حجم الجزء (حرف)</label>
     <input id="chunk" type="number" min="300" max="5000" step="100" inputmode="numeric">
     <div class="hint">أكبر = طلبات أقل من رصيدك اليومي. أصغر = أخطاء انقطاع أقل.</div>
+
+    <label>العمل في الخلفية</label>
+    <div class="row">
+      <div class="hint" id="bgState" style="margin:0"></div>
+      <button class="small" id="bgBtn" type="button">السماح</button>
+    </div>
 
     <button id="save" type="button" style="margin-top:12px;width:100%">حفظ الإعدادات</button>
   </details>
@@ -204,6 +215,22 @@
     return k.on ? ["جاهز", "ok"] : ["متوقف", ""];
   }
 
+  // عدّاد اليوم لكل مفتاح: {day, ok, fail, rej} — يبدأ من الصفر عند تجدد رصيد Google
+  function todayStats(k) {
+    const d = quotaDay();
+    if (!k.stats || k.stats.day !== d) k.stats = { day: d, ok: 0, fail: 0, rej: 0 };
+    return k.stats;
+  }
+
+  function statsHtml(k) {
+    const s = todayStats(k);
+    const used = s.ok + s.fail;
+    return `<span>اليوم: <b>${used}</b> طلب مستهلك</span>` +
+           `<span class="s-ok">✓ نجح <b>${s.ok}</b></span>` +
+           `<span class="s-fail">✗ فشل <b>${s.fail}</b></span>` +
+           (s.rej ? `<span class="s-rej">⛔ مرفوض <b>${s.rej}</b></span>` : "");
+  }
+
   function renderKeys() {
     const box = $("keys");
     box.innerHTML = "";
@@ -219,6 +246,7 @@
           <span class="spacer"></span>
           <label class="switch" title="تفعيل / إيقاف"><input type="checkbox" ${k.on ? "checked" : ""}><span></span></label>
         </div>
+        <div class="key-stats">${statsHtml(k)}</div>
         <div class="row">
           <input type="password" autocomplete="off" spellcheck="false" placeholder="AIza… أو AQ.…">
           <button class="small eye" type="button">👁</button>
@@ -238,11 +266,12 @@
         chip.textContent = l; chip.className = "chip " + c;
       };
       el.querySelector(".eye").onclick = () => { inp.type = inp.type === "password" ? "text" : "password"; };
-      el.querySelector(".switch input").onchange = (e) => { k.on = e.target.checked; persist(); renderKeys(); };
-      el.querySelector(".play").onclick = () => { START = i; k.on = true; persist(); renderKeys(); };
-      el.querySelector(".reset").onclick = () => { k.bad = false; k.daily = {}; k.temp = false; persist(); renderKeys(); };
+      el.querySelector(".switch input").onchange = (e) => { sync(); k.on = e.target.checked; persist(); renderKeys(); };
+      el.querySelector(".play").onclick = () => { sync(); START = i; k.on = true; persist(); renderKeys(); };
+      el.querySelector(".reset").onclick = () => { sync(); k.bad = false; k.daily = {}; k.temp = false; persist(); renderKeys(); };
       el.querySelector(".del").onclick = () => {
         if (KEYS.length > 1 && !confirm(`حذف المفتاح ${i + 1}؟`)) return;
+        sync();
         KEYS.splice(i, 1);
         if (!KEYS.length) KEYS.push({ key: "", on: true, daily: {} });
         if (START >= i && START > 0) START--;
@@ -275,13 +304,23 @@
              style: $("style").value.trim() || DEFAULTS.style, chunk };
   }
 
+  function sync() {
+    let saved = [];
+    try { saved = JSON.parse(Android.loadSettings() || "{}").keys || []; } catch (e) {}
+    for (const k of KEYS) {
+      const f = saved.find((x) => (x.key || "").trim() === k.key && k.key);
+      if (f) { k.stats = f.stats; k.daily = f.daily || {}; k.bad = !!f.bad; }
+    }
+  }
+
   function persist() {
     const s = readSettings();
-    s.keys = KEYS.map((k) => ({ key: k.key, on: k.on, daily: k.daily || {}, bad: !!k.bad }));
+    s.keys = KEYS.map((k) => ({ key: k.key, on: k.on, daily: k.daily || {}, bad: !!k.bad, stats: todayStats(k) }));
     Android.saveSettings(JSON.stringify(s));
   }
 
   function saveSettings(quiet) {
+    sync();
     persist();
     if (!quiet) { onLog("✓ حُفظت الإعدادات."); $("settingsCard").open = false; }
   }
@@ -304,12 +343,12 @@
   function onKeyStatus(ui, status, model) {
     const k = KEYS[ui];
     if (!k) return;
+    // العدّاد والنفاد تحفظهما الخدمة نفسها (تعمل حتى لو كانت الواجهة مغلقة)، هنا نقرأ فقط
     if (status === "active") RUNNING = ui;
-    else if (status === "daily") { k.daily = k.daily || {}; k.daily[model] = quotaDay(); if (RUNNING === ui) RUNNING = -1; }
     else if (status === "temp") { k.temp = true; if (RUNNING === ui) RUNNING = -1; }
-    else if (status === "bad") { k.bad = true; if (RUNNING === ui) RUNNING = -1; }
+    else if (status === "daily" || status === "bad") { if (RUNNING === ui) RUNNING = -1; }
     else if (status === "ok") k.temp = false;
-    persist();
+    sync();
     renderKeys();
   }
 
@@ -381,25 +420,44 @@
     l.scrollTop = l.scrollHeight;
   }
   function onProgress(p) { $("bar").style.width = p + "%"; }
-  function onDone(r) {
-    RUNNING = -1; KEYS.forEach((k) => { k.temp = false; }); renderKeys();
-    $("start").disabled = false;
-    $("start").textContent = "3) ابدأ التعليق الصوتي";
+  const START_LABEL = "3) ابدأ التعليق الصوتي";
+  function setBusy(b) {
+    $("start").disabled = b;
+    $("start").textContent = b ? "⏳ يعمل في الخلفية… يمكنك الخروج من التطبيق" : START_LABEL;
+  }
+
+  function showResult(r) {
     $("audioPath").textContent = r.audio;
     $("videoBlock").style.display = r.video ? "" : "none";
     if (r.video) $("videoPath").textContent = r.video;
     $("result").style.display = "block";
+  }
+
+  // يُستدعى عند فتح التطبيق: يعرض ما حدث أثناء غيابك
+  function onState(st) {
+    $("log").textContent = st.log || "";
+    $("log").scrollTop = $("log").scrollHeight;
+    onProgress(st.progress || 0);
+    setBusy(!!st.running);
+    if (st.result) showResult(st.result);
+    sync(); renderKeys();
+  }
+
+  function onDone(r) {
+    RUNNING = -1; KEYS.forEach((k) => { k.temp = false; }); sync(); renderKeys();
+    setBusy(false);
+    showResult(r);
     $("result").scrollIntoView({ behavior: "smooth" });
   }
   function onError(m) {
-    RUNNING = -1; KEYS.forEach((k) => { k.temp = false; }); renderKeys();
-    $("start").disabled = false;
-    $("start").textContent = "3) ابدأ التعليق الصوتي";
+    RUNNING = -1; KEYS.forEach((k) => { k.temp = false; }); sync(); renderKeys();
+    setBusy(false);
     alert("خطأ:\n" + m);
   }
 
   // ---- الأزرار
   $("addKey").onclick = () => {
+    sync();
     KEYS.push({ key: "", on: true, daily: {} });
     persist(); renderKeys();
     const inputs = document.querySelectorAll("#keys input[type=password]");
@@ -418,6 +476,7 @@
     const p = parseScript($("text").value);
     const text = p.read;
     if (!text) return alert("لا يوجد نص للقراءة. اكتب نص التعليق أو حمّله من ملف.");
+    sync();
     const keys = keysForRun();
     if (!keys.length) {
       $("settingsCard").open = true;
@@ -431,12 +490,24 @@
     $("result").style.display = "none";
     $("log").textContent = "";
     onProgress(3);
-    $("start").disabled = true;
-    $("start").textContent = "جارٍ العمل… لا تغلق التطبيق";
+    setBusy(true);
     Android.start(JSON.stringify(Object.assign({ text }, s)));
   };
 
+  function updateBg() {
+    let restricted = true;
+    try { restricted = Android.batteryRestricted(); } catch (e) {}
+    $("bgState").innerHTML = restricted
+      ? "⚠️ توفير البطارية قد يوقف العمل عند الخروج من التطبيق. اضغط «السماح» ثم اختر «السماح / بلا قيود»."
+      : "✓ مسموح: يكمل العمل حتى لو خرجت من التطبيق أو أطفأت الشاشة.";
+    $("bgBtn").style.display = restricted ? "" : "none";
+  }
+  $("bgBtn").onclick = () => Android.openBatterySettings();
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) updateBg(); });
+
   loadSettings();
+  updateBg();
+  try { if (Android.isRunning()) setBusy(true); } catch (e) {}
 </script>
 </body>
 </html>

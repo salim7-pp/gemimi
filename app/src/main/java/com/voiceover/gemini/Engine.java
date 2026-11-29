@@ -2,6 +2,7 @@ package com.voiceover.gemini;
 
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaExtractor;
@@ -80,13 +81,25 @@ class Engine {
         }
     }
 
-    private final MainActivity act;
+    /** ما يُبلَّغ به أثناء العمل (الخدمة تعرضه في الإشعار والواجهة) */
+    interface Callbacks {
+        void log(String msg);
+
+        void progress(int p);
+
+        /** status: active | success | fail | daily | temp | bad | ok */
+        void keyStatus(int ui, String key, String status, String model);
+    }
+
+    private final Context ctx;
+    private final Callbacks cb;
     private int sampleRate = 24000;
     private final List<KeySlot> keys = new ArrayList<>();
     private int current = 0;
 
-    Engine(MainActivity act) {
-        this.act = act;
+    Engine(Context ctx, Callbacks cb) {
+        this.ctx = ctx;
+        this.cb = cb;
     }
 
     /** keysJson: [{"key":"...","ui":0,"daily":["model",...]}, ...] بترتيب الاستعمال */
@@ -103,56 +116,56 @@ class Engine {
         }
         if (keys.isEmpty()) throw new Exception("أضف مفتاح API واحدًا على الأقل وفعّله في الإعدادات.");
         if (text.trim().isEmpty()) throw new Exception("نص التعليق فارغ.");
-        act.log("المفاتيح المفعّلة: " + keys.size() + " — البداية بالمفتاح " + (keys.get(0).ui + 1));
+        cb.log("المفاتيح المفعّلة: " + keys.size() + " — البداية بالمفتاح " + (keys.get(0).ui + 1));
 
         List<String> parts = split(text, chunk);
-        act.log("قُسّم النص إلى " + parts.size() + " جزء (= " + parts.size() + " طلب على الأقل).");
+        cb.log("قُسّم النص إلى " + parts.size() + " جزء (= " + parts.size() + " طلب على الأقل).");
 
         // وصف الأسلوب يجب أن يكون قصيرًا، وإلا ظن النموذج أن المطلوب ردّ نصي
         String styleDesc = style.trim().replaceAll("[:：\\s]+$", "");
         if (styleDesc.length() > 220) styleDesc = styleDesc.substring(0, 220);
-        act.log("الأسلوب: " + styleDesc);
+        cb.log("الأسلوب: " + styleDesc);
 
         ByteArrayOutputStream pcm = new ByteArrayOutputStream();
         byte[] silence = new byte[2 * 7200]; // 0.3 ثانية
         for (int i = 0; i < parts.size(); i++) {
-            act.log("[" + (i + 1) + "/" + parts.size() + "] توليد الصوت…");
+            cb.log("[" + (i + 1) + "/" + parts.size() + "] توليد الصوت…");
             byte[] audio = speak(model, voice, styleDesc, parts.get(i));
             pcm.write(audio);
             pcm.write(silence);
-            act.progress(10 + 70 * (i + 1) / parts.size());
+            cb.progress(10 + 70 * (i + 1) / parts.size());
         }
 
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
         String base = videoName != null ? videoName.replaceAll("\\.[^.]*$", "") : "voiceover";
         base = base.replaceAll("[\\\\/:*?\"<>|]", "_");
 
-        File cache = act.getCacheDir();
+        File cache = ctx.getCacheDir();
         File m4a = new File(cache, "voice.m4a");
-        act.log("تحويل الصوت إلى M4A…");
+        cb.log("تحويل الصوت إلى M4A…");
         encodeAac(pcm.toByteArray(), sampleRate, m4a);
-        act.progress(88);
+        cb.progress(88);
 
         Result r = new Result();
         String audioName = base + "_voice_" + stamp + ".m4a";
         r.audio = saveToStore(m4a, audioName, "audio/mp4", false);
         r.audioPath = "Music/" + FOLDER + "/" + audioName;
-        act.log("✓ الصوت: " + r.audioPath);
+        cb.log("✓ الصوت: " + r.audioPath);
 
         if (videoUri != null) {
-            act.log("دمج الصوت مع الفيديو…");
+            cb.log("دمج الصوت مع الفيديو…");
             File out = new File(cache, "voiced.mp4");
             mux(videoUri, m4a, out);
             String videoOut = base + "_voiced_" + stamp + ".mp4";
             r.video = saveToStore(out, videoOut, "video/mp4", true);
             r.videoPath = "Movies/" + FOLDER + "/" + videoOut;
-            act.log("✓ الفيديو: " + r.videoPath);
+            cb.log("✓ الفيديو: " + r.videoPath);
             //noinspection ResultOfMethodCallIgnored
             out.delete();
         }
         //noinspection ResultOfMethodCallIgnored
         m4a.delete();
-        act.progress(100);
+        cb.progress(100);
         return r;
     }
 
@@ -183,9 +196,9 @@ class Engine {
             if (k.usable(model)) {
                 if (idx != current) {
                     current = idx;
-                    act.log("   ⇄ الانتقال إلى المفتاح " + (k.ui + 1));
+                    cb.log("   ⇄ الانتقال إلى المفتاح " + (k.ui + 1));
                 }
-                act.keyStatus(k.ui, "active", model);
+                cb.keyStatus(k.ui, k.key, "active", model);
                 return k;
             }
         }
@@ -228,31 +241,34 @@ class Engine {
                     while (attempt <= RETRIES) {
                         KeySlot k = pickKey(m);
                         if (k == null) {
-                            act.log("   (لا يوجد مفتاح متاح لـ " + m + "، ننتقل لنموذج آخر)");
+                            cb.log("   (لا يوجد مفتاح متاح لـ " + m + "، ننتقل لنموذج آخر)");
                             break methodLoop;
                         }
                         try {
-                            act.log("   ← " + label + " — مفتاح " + (k.ui + 1) + " — محاولة " + attempt);
-                            return interactions ? callInteractions(k.key, m, voice, style, text)
+                            cb.log("   ← " + label + " — مفتاح " + (k.ui + 1) + " — محاولة " + attempt);
+                            byte[] audio = interactions ? callInteractions(k.key, m, voice, style, text)
                                     : callGenerate(k.key, m, voice, prompt);
+                            cb.keyStatus(k.ui, k.key, "success", m);
+                            return audio;
                         } catch (ApiException e) {
                             last = e;
-                            act.log("   ✗ " + shorten(e.getMessage()));
+                            cb.log("   ✗ " + shorten(e.getMessage()));
+                            if (!isBadKey(e) && !isQuota(e)) cb.keyStatus(k.ui, k.key, "fail", m);
                             if (isBadKey(e)) {
                                 k.bad = true;
-                                act.keyStatus(k.ui, "bad", m);
-                                act.log("   ✗ المفتاح " + (k.ui + 1) + " غير صالح — نتخطّاه");
+                                cb.keyStatus(k.ui, k.key, "bad", m);
+                                cb.log("   ✗ المفتاح " + (k.ui + 1) + " غير صالح — نتخطّاه");
                                 continue;                       // نفس المحاولة بمفتاح آخر
                             }
                             if (isQuota(e)) {
                                 if (isDaily(e)) {
                                     k.daily.add(m);
-                                    act.keyStatus(k.ui, "daily", m);
-                                    act.log("   ⛔ نفد الرصيد اليومي للمفتاح " + (k.ui + 1) + " مع " + m);
+                                    cb.keyStatus(k.ui, k.key, "daily", m);
+                                    cb.log("   ⛔ نفد الرصيد اليومي للمفتاح " + (k.ui + 1) + " مع " + m);
                                 } else {
                                     k.temp.add(m);
-                                    act.keyStatus(k.ui, "temp", m);
-                                    act.log("   ⏳ المفتاح " + (k.ui + 1) + " بلغ حد الدقيقة");
+                                    cb.keyStatus(k.ui, k.key, "temp", m);
+                                    cb.log("   ⏳ المفتاح " + (k.ui + 1) + " بلغ حد الدقيقة");
                                 }
                                 continue;                       // نفس المحاولة بمفتاح آخر
                             }
@@ -261,7 +277,8 @@ class Engine {
                             Thread.sleep(3000L * attempt);
                         } catch (Exception e) {
                             last = e;
-                            act.log("   ✗ " + shorten(String.valueOf(e.getMessage())));
+                            cb.log("   ✗ " + shorten(String.valueOf(e.getMessage())));
+                            cb.keyStatus(k.ui, k.key, "fail", m);
                             attempt++;
                             Thread.sleep(3000L * attempt);
                         }
@@ -276,11 +293,11 @@ class Engine {
             }
             if (allBad) throw new Exception("كل المفاتيح غير صالحة. تحقّق منها في الإعدادات.");
             if (anyTemp && !waited) {                            // حد الدقيقة: ننتظر ثم نعيد
-                act.log("⏳ كل المفاتيح بلغت حد الدقيقة — انتظار 65 ثانية…");
+                cb.log("⏳ كل المفاتيح بلغت حد الدقيقة — انتظار 65 ثانية…");
                 Thread.sleep(65000);
                 for (KeySlot k : keys) {
                     k.temp.clear();
-                    if (!k.bad) act.keyStatus(k.ui, "ok", "");
+                    if (!k.bad) cb.keyStatus(k.ui, k.key, "ok", "");
                 }
                 waited = true;
                 continue;
@@ -460,7 +477,7 @@ class Engine {
     /** صورة الفيديو الأصلي + الصوت الجديد ← ملف MP4 (بدون إعادة ترميز الصورة) */
     private void mux(Uri video, File audio, File out) throws Exception {
         MediaExtractor vx = new MediaExtractor();
-        vx.setDataSource(act, video, null);
+        vx.setDataSource(ctx, video, null);
         int vt = -1;
         MediaFormat vf = null;
         for (int i = 0; i < vx.getTrackCount(); i++) {
@@ -521,7 +538,7 @@ class Engine {
 
     // ------------------------------------------------------------------ الحفظ
     private Uri saveToStore(File src, String name, String mime, boolean isVideo) throws Exception {
-        ContentResolver cr = act.getContentResolver();
+        ContentResolver cr = ctx.getContentResolver();
         ContentValues cv = new ContentValues();
         cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
         cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);

@@ -10,8 +10,25 @@ android {
         applicationId 'com.voiceover.gemini'
         minSdk 29
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        // رقم إصدار يزيد تلقائيًا مع كل بناء على GitHub
+        versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
+        versionName "1.${System.getenv('GITHUB_RUN_NUMBER') ?: '0'}"
+    }
+
+    // مفتاح توقيع ثابت: بدونه يولّد GitHub مفتاحًا جديدًا كل مرة فيرفض الهاتف التحديث
+    signingConfigs {
+        fixed {
+            storeFile file('voiceover.keystore')
+            storePassword '018049e6750b6d0530696cf5'
+            keyAlias 'voiceover'
+            keyPassword '018049e6750b6d0530696cf5'
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.fixed
+        }
     }
 
     compileOptions {
