@@ -27,7 +27,9 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -41,7 +43,7 @@ class Engine {
             "gemini-2.5-pro-preview-tts",
     };
     private static final String BASE = "https://generativelanguage.googleapis.com/v1beta/";
-    private static final int RETRIES = 3;
+    private static final int RETRIES = 2; // كل محاولة تُحسب من رصيدك اليومي
     private static final String FOLDER = "GeminiVoiceover";
 
     static class Result {
@@ -51,33 +53,71 @@ class Engine {
 
     private static class ApiException extends Exception {
         final int code;
+        final String raw;
 
-        ApiException(int code, String msg) {
+        ApiException(int code, String msg, String raw) {
             super(msg);
             this.code = code;
+            this.raw = raw == null ? "" : raw;
+        }
+    }
+
+    /** مفتاح واحد وحالته أثناء التشغيل */
+    static class KeySlot {
+        final String key;
+        final int ui;                                   // رقمه في الواجهة
+        final Set<String> daily = new HashSet<>();     // نماذج نفد رصيدها اليومي بهذا المفتاح
+        final Set<String> temp = new HashSet<>();      // حد الدقيقة (مؤقت)
+        boolean bad = false;
+
+        KeySlot(String key, int ui) {
+            this.key = key;
+            this.ui = ui;
+        }
+
+        boolean usable(String model) {
+            return !bad && !daily.contains(model) && !temp.contains(model);
         }
     }
 
     private final MainActivity act;
     private int sampleRate = 24000;
+    private final List<KeySlot> keys = new ArrayList<>();
+    private int current = 0;
 
     Engine(MainActivity act) {
         this.act = act;
     }
 
-    Result run(String key, String model, String voice, String style, int chunk,
+    /** keysJson: [{"key":"...","ui":0,"daily":["model",...]}, ...] بترتيب الاستعمال */
+    Result run(JSONArray keysJson, String model, String voice, String style, int chunk,
                String text, Uri videoUri, String videoName) throws Exception {
-        if (key.isEmpty()) throw new Exception("ضع مفتاح API في الإعدادات أولًا.");
+        for (int i = 0; i < keysJson.length(); i++) {
+            JSONObject o = keysJson.getJSONObject(i);
+            String k = o.optString("key", "").trim();
+            if (k.isEmpty()) continue;
+            KeySlot s = new KeySlot(k, o.optInt("ui", i));
+            JSONArray d = o.optJSONArray("daily");
+            if (d != null) for (int j = 0; j < d.length(); j++) s.daily.add(d.optString(j));
+            keys.add(s);
+        }
+        if (keys.isEmpty()) throw new Exception("أضف مفتاح API واحدًا على الأقل وفعّله في الإعدادات.");
         if (text.trim().isEmpty()) throw new Exception("نص التعليق فارغ.");
+        act.log("المفاتيح المفعّلة: " + keys.size() + " — البداية بالمفتاح " + (keys.get(0).ui + 1));
 
         List<String> parts = split(text, chunk);
         act.log("قُسّم النص إلى " + parts.size() + " جزء (= " + parts.size() + " طلب على الأقل).");
+
+        // وصف الأسلوب يجب أن يكون قصيرًا، وإلا ظن النموذج أن المطلوب ردّ نصي
+        String styleDesc = style.trim().replaceAll("[:：\\s]+$", "");
+        if (styleDesc.length() > 220) styleDesc = styleDesc.substring(0, 220);
+        act.log("الأسلوب: " + styleDesc);
 
         ByteArrayOutputStream pcm = new ByteArrayOutputStream();
         byte[] silence = new byte[2 * 7200]; // 0.3 ثانية
         for (int i = 0; i < parts.size(); i++) {
             act.log("[" + (i + 1) + "/" + parts.size() + "] توليد الصوت…");
-            byte[] audio = speak(key, model, voice, style + "\n\n" + parts.get(i));
+            byte[] audio = speak(model, voice, styleDesc, parts.get(i));
             pcm.write(audio);
             pcm.write(silence);
             act.progress(10 + 70 * (i + 1) / parts.size());
@@ -135,42 +175,123 @@ class Engine {
     }
 
     // ------------------------------------------------------------------ Gemini
-    private byte[] speak(String key, String model, String voice, String prompt) throws Exception {
+    /** المفتاح الحالي إن كان صالحًا لهذا النموذج، وإلا التالي في الدور. null إن لم يبقَ أي مفتاح */
+    private KeySlot pickKey(String model) {
+        for (int n = 0; n < keys.size(); n++) {
+            int idx = (current + n) % keys.size();
+            KeySlot k = keys.get(idx);
+            if (k.usable(model)) {
+                if (idx != current) {
+                    current = idx;
+                    act.log("   ⇄ الانتقال إلى المفتاح " + (k.ui + 1));
+                }
+                act.keyStatus(k.ui, "active", model);
+                return k;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isQuota(ApiException e) {
+        String all = (e.getMessage() + " " + e.raw);
+        return e.code == 429 || all.contains("RESOURCE_EXHAUSTED") || all.toLowerCase(Locale.US).contains("quota");
+    }
+
+    private static boolean isDaily(ApiException e) {
+        String all = (e.getMessage() + " " + e.raw).toLowerCase(Locale.US);
+        return all.contains("per_day") || all.contains("perday") || all.contains("per day");
+    }
+
+    private static boolean isBadKey(ApiException e) {
+        String m = e.getMessage();
+        return e.code == 401 || (e.code == 403 && !m.contains("quota"))
+                || m.contains("API key not valid") || m.contains("API_KEY_INVALID");
+    }
+
+    private byte[] speak(String model, String voice, String style, String text) throws Exception {
+        // النماذج القديمة: صيغة «اقرأ بأسلوب كذا: النص»
+        String prompt = "اقرأ النص التالي بصوت عالٍ كما هو حرفيًا، " + style + ":\n" + text;
         List<String> order = new ArrayList<>();
         order.add(model);
         for (String m : MODELS) if (!m.equals(model)) order.add(m);
 
         Exception last = null;
-        for (String m : order) {
-            boolean[] methods = m.startsWith("gemini-3") ? new boolean[]{true, false} : new boolean[]{false};
-            for (boolean interactions : methods) {
-                String label = m + (interactions ? " (interactions)" : "");
-                for (int attempt = 1; attempt <= RETRIES; attempt++) {
-                    try {
-                        act.log("   ← " + label + " — محاولة " + attempt);
-                        return interactions ? callInteractions(key, m, voice, prompt)
-                                : callGenerate(key, m, voice, prompt);
-                    } catch (ApiException e) {
-                        last = e;
-                        act.log("   ✗ " + shorten(e.getMessage()));
-                        if (e.code == 401 || e.code == 403 || e.getMessage().contains("API key")) {
-                            throw new Exception("مفتاح API غير صحيح. تحقّق منه في الإعدادات.");
+        boolean waited = false;
+        while (true) {
+            for (String m : order) {
+                // نماذج 3.x: الطريقة الموصى بها (interactions + style) أولًا، ثم العادية
+                boolean[] methods = m.startsWith("gemini-3") ? new boolean[]{true, false} : new boolean[]{false};
+                methodLoop:
+                for (boolean interactions : methods) {
+                    String label = m + (interactions ? " (interactions)" : "");
+                    int attempt = 1;
+                    while (attempt <= RETRIES) {
+                        KeySlot k = pickKey(m);
+                        if (k == null) {
+                            act.log("   (لا يوجد مفتاح متاح لـ " + m + "، ننتقل لنموذج آخر)");
+                            break methodLoop;
                         }
-                        if (e.code == 404) break;                 // النموذج غير متاح
-                        if (e.code == 429) {                       // انتهى رصيد هذا النموذج
-                            act.log("   (انتهى الرصيد لهذا النموذج، ننتقل لغيره)");
-                            break;
+                        try {
+                            act.log("   ← " + label + " — مفتاح " + (k.ui + 1) + " — محاولة " + attempt);
+                            return interactions ? callInteractions(k.key, m, voice, style, text)
+                                    : callGenerate(k.key, m, voice, prompt);
+                        } catch (ApiException e) {
+                            last = e;
+                            act.log("   ✗ " + shorten(e.getMessage()));
+                            if (isBadKey(e)) {
+                                k.bad = true;
+                                act.keyStatus(k.ui, "bad", m);
+                                act.log("   ✗ المفتاح " + (k.ui + 1) + " غير صالح — نتخطّاه");
+                                continue;                       // نفس المحاولة بمفتاح آخر
+                            }
+                            if (isQuota(e)) {
+                                if (isDaily(e)) {
+                                    k.daily.add(m);
+                                    act.keyStatus(k.ui, "daily", m);
+                                    act.log("   ⛔ نفد الرصيد اليومي للمفتاح " + (k.ui + 1) + " مع " + m);
+                                } else {
+                                    k.temp.add(m);
+                                    act.keyStatus(k.ui, "temp", m);
+                                    act.log("   ⏳ المفتاح " + (k.ui + 1) + " بلغ حد الدقيقة");
+                                }
+                                continue;                       // نفس المحاولة بمفتاح آخر
+                            }
+                            if (e.code == 404) break;            // هذه الطريقة غير متاحة: جرّب الطريقة التالية
+                            attempt++;
+                            Thread.sleep(3000L * attempt);
+                        } catch (Exception e) {
+                            last = e;
+                            act.log("   ✗ " + shorten(String.valueOf(e.getMessage())));
+                            attempt++;
+                            Thread.sleep(3000L * attempt);
                         }
-                        Thread.sleep(3000L * attempt);
-                    } catch (Exception e) {
-                        last = e;
-                        act.log("   ✗ " + shorten(String.valueOf(e.getMessage())));
-                        Thread.sleep(3000L * attempt);
                     }
                 }
             }
+
+            boolean allBad = true, anyTemp = false;
+            for (KeySlot k : keys) {
+                if (!k.bad) allBad = false;
+                if (!k.temp.isEmpty()) anyTemp = true;
+            }
+            if (allBad) throw new Exception("كل المفاتيح غير صالحة. تحقّق منها في الإعدادات.");
+            if (anyTemp && !waited) {                            // حد الدقيقة: ننتظر ثم نعيد
+                act.log("⏳ كل المفاتيح بلغت حد الدقيقة — انتظار 65 ثانية…");
+                Thread.sleep(65000);
+                for (KeySlot k : keys) {
+                    k.temp.clear();
+                    if (!k.bad) act.keyStatus(k.ui, "ok", "");
+                }
+                waited = true;
+                continue;
+            }
+            boolean allDaily = true;
+            for (KeySlot k : keys) if (!k.bad && k.daily.size() < order.size()) allDaily = false;
+            if (allDaily) {
+                throw new Exception("نفد الرصيد اليومي لكل المفاتيح. يتجدد حوالي الساعة 9 صباحًا بتوقيت الجزائر.");
+            }
+            throw new Exception("فشلت كل المحاولات: " + (last == null ? "" : shorten(last.getMessage())));
         }
-        throw new Exception("فشلت كل المحاولات: " + (last == null ? "" : shorten(last.getMessage())));
     }
 
     private static String shorten(String s) {
@@ -190,10 +311,19 @@ class Engine {
         return extractAudio(post(key, BASE + "models/" + model + ":generateContent", body));
     }
 
-    private byte[] callInteractions(String key, String model, String voice, String prompt) throws Exception {
+    /** الطريقة الموصى بها حاليًا: النص وحده + وصف الأسلوب في speech_metadata */
+    private byte[] callInteractions(String key, String model, String voice, String style, String text) throws Exception {
+        JSONObject item = new JSONObject()
+                .put("type", "text")
+                .put("text", text)
+                .put("annotations", new JSONArray().put(new JSONObject()
+                        .put("type", "speech_metadata")
+                        .put("style", style)));
         JSONObject body = new JSONObject();
         body.put("model", model);
-        body.put("input", prompt);
+        body.put("input", new JSONArray().put(new JSONObject()
+                .put("type", "user_input")
+                .put("content", new JSONArray().put(item))));
         body.put("response_format", new JSONObject().put("type", "audio"));
         body.put("generation_config", new JSONObject()
                 .put("speech_config", new JSONArray().put(new JSONObject().put("voice", voice))));
@@ -221,7 +351,7 @@ class Engine {
                 msg = new JSONObject(resp).getJSONObject("error").getString("message");
             } catch (Exception ignored) {
             }
-            throw new ApiException(code, "Error " + code + ": " + msg);
+            throw new ApiException(code, "Error " + code + ": " + msg, resp);
         }
         return new JSONObject(resp);
     }
@@ -230,7 +360,15 @@ class Engine {
     private byte[] extractAudio(JSONObject resp) throws Exception {
         List<String> found = new ArrayList<>();
         findAudio(resp, found);
-        if (found.isEmpty()) throw new Exception("لم يرجع Gemini أي صوت.");
+        if (found.isEmpty()) {
+            String why = "";
+            JSONObject cand = resp.optJSONArray("candidates") != null
+                    ? resp.optJSONArray("candidates").optJSONObject(0) : null;
+            if (cand != null) why = " (finishReason: " + cand.optString("finishReason", "?") + ")";
+            JSONObject fb = resp.optJSONObject("promptFeedback");
+            if (fb != null) why += " (blockReason: " + fb.optString("blockReason", "?") + ")";
+            throw new Exception("لم يرجع Gemini أي صوت" + why);
+        }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         for (String b64 : found) out.write(Base64.decode(b64, Base64.DEFAULT));
         return out.toByteArray();

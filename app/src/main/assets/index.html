@@ -41,7 +41,7 @@
   details[open] summary::after { content: "▴"; }
   .hint { color: var(--muted); font-size: 12.5px; margin-top: 6px; line-height: 1.6; }
   .file { color: var(--ok); font-size: 14px; margin-top: 8px; word-break: break-all; }
-  .stats { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  .stats { color: var(--muted); font-size: 13px; margin-top: 6px; white-space: pre-line; line-height: 1.7; }
   .bar { height: 8px; background: var(--card); border-radius: 99px; overflow: hidden; border: 1px solid var(--line); }
   .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
   #log { background: #020617; border-radius: 10px; padding: 10px; font: 12px/1.6 monospace;
@@ -51,6 +51,35 @@
   #result .path { color: var(--muted); font-size: 13px; margin: 2px 0 10px; word-break: break-all; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
   .eye { flex: 0 0 auto; }
+
+  /* ---- المفاتيح */
+  .keys { display: grid; gap: 10px; }
+  .key { border: 1px solid var(--line); border-radius: 12px; padding: 10px; background: var(--bg); }
+  .key.off { opacity: .55; }
+  .key.current { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .key-top { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .key-name { font-weight: 700; font-size: 15px; }
+  .chip { font-size: 12px; padding: 3px 9px; border-radius: 99px; background: #1E293B; color: var(--muted);
+          border: 1px solid var(--line); white-space: nowrap; }
+  .chip.ok { color: var(--ok); border-color: #166534; background: #052E16; }
+  .chip.active { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+  .chip.daily, .chip.bad { color: #FECACA; background: #450A0A; border-color: #7F1D1D; }
+  .chip.temp { color: #FDE68A; background: #422006; border-color: #854D0E; }
+  .spacer { flex: 1; }
+  .key input { padding: 9px 10px; font-size: 14px; direction: ltr; text-align: left; }
+  .key-actions { display: flex; gap: 8px; margin-top: 8px; }
+  .key-actions button { padding: 8px 10px; font-size: 14px; }
+  .key-actions .play { flex: 1; }
+  .key-actions .play.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 700; }
+  /* مفتاح تشغيل/إيقاف */
+  .switch { position: relative; display: inline-block; margin: 0; width: 48px; height: 28px; flex: 0 0 auto; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; padding: 0; margin: 0; }
+  .switch span { position: absolute; inset: 0; background: #475569; border-radius: 99px; transition: .2s; }
+  .switch span::before { content: ""; position: absolute; width: 22px; height: 22px; top: 3px; right: 3px;
+                         background: #fff; border-radius: 50%; transition: .2s; }
+  .switch input:checked + span { background: var(--ok); }
+  .switch input:checked + span::before { transform: translateX(-20px); }
+  #addKey { width: 100%; border-style: dashed; margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -62,10 +91,12 @@
 <main>
   <details class="card" id="settingsCard">
     <summary>⚙️ الإعدادات</summary>
-    <label for="key">مفتاح API</label>
-    <div class="row">
-      <input id="key" type="password" autocomplete="off" placeholder="الصق مفتاحك من aistudio.google.com">
-      <button class="small eye" id="eye" type="button">إظهار</button>
+    <label>مفاتيح API</label>
+    <div class="keys" id="keys"></div>
+    <button id="addKey" type="button">＋ إضافة مفتاح</button>
+    <div class="hint">
+      ▶ = ابدأ بهذا المفتاح. المفتاح الأخضر مفعّل. عندما ينفد رصيد مفتاح، ينتقل التطبيق تلقائيًا إلى التالي.<br>
+      مهم: الرصيد محسوب على <b>المشروع</b> في Google، فالمفاتيح من نفس المشروع تتشارك نفس الرصيد.
     </div>
 
     <label for="voice">الصوت</label>
@@ -142,17 +173,97 @@
 <script>
   const $ = (id) => document.getElementById(id);
   const DEFAULTS = {
-    key: "", voice: "Kore", model: "gemini-3.1-flash-tts-preview",
-    style: "اقرأ النص التالي بالعربية بصوت واضح وهادئ ونبرة شرح احترافية:", chunk: 2000
+    voice: "Kore", model: "gemini-3.1-flash-tts-preview",
+    style: "بالعربية الفصحى، بصوت واضح وهادئ ونبرة راوٍ دافئة", chunk: 2000
   };
+
+  // ---- المفاتيح: [{key, on, daily:{model: "YYYY-MM-DD"}, bad}]
+  let KEYS = [];
+  let START = 0;          // المفتاح الذي نبدأ به (زر ▶)
+  let RUNNING = -1;       // المفتاح المستعمل الآن
+
+  // الرصيد اليومي يتجدد عند منتصف الليل بتوقيت كاليفورنيا
+  function quotaDay() {
+    try { return new Date().toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" }); }
+    catch (e) { return new Date(Date.now() - 8 * 3600e3).toISOString().slice(0, 10); }
+  }
+
+  function exhaustedToday(k) {
+    const today = quotaDay();
+    return Object.keys(k.daily || {}).filter((m) => k.daily[m] === today);
+  }
+
+  function keyChip(k, i) {
+    if (!k.key.trim()) return ["فارغ", ""];
+    if (k.bad) return ["غير صالح", "bad"];
+    if (i === RUNNING) return ["يعمل الآن", "active"];
+    if (k.temp) return ["حد الدقيقة", "temp"];
+    const ex = exhaustedToday(k);
+    if (ex.length >= 3) return ["نفد اليوم", "daily"];
+    if (ex.length) return [`نفد ${ex.length} من 3 نماذج`, "temp"];
+    return k.on ? ["جاهز", "ok"] : ["متوقف", ""];
+  }
+
+  function renderKeys() {
+    const box = $("keys");
+    box.innerHTML = "";
+    if (START >= KEYS.length) START = 0;
+    KEYS.forEach((k, i) => {
+      const [label, cls] = keyChip(k, i);
+      const el = document.createElement("div");
+      el.className = "key" + (k.on ? "" : " off") + (i === START ? " current" : "");
+      el.innerHTML = `
+        <div class="key-top">
+          <span class="key-name">مفتاح ${i + 1}</span>
+          <span class="chip ${cls}">${label}</span>
+          <span class="spacer"></span>
+          <label class="switch" title="تفعيل / إيقاف"><input type="checkbox" ${k.on ? "checked" : ""}><span></span></label>
+        </div>
+        <div class="row">
+          <input type="password" autocomplete="off" spellcheck="false" placeholder="AIza… أو AQ.…">
+          <button class="small eye" type="button">👁</button>
+        </div>
+        <div class="key-actions">
+          <button class="play ${i === START ? "on" : ""}" type="button">${i === START ? "▶ البداية من هنا" : "▶ ابدأ بهذا"}</button>
+          <button class="reset" type="button" title="إعادة الحالة">↺</button>
+          <button class="del" type="button" title="حذف">🗑</button>
+        </div>`;
+      const inp = el.querySelector("input[type=password]");
+      inp.value = k.key;
+      const chip = el.querySelector(".chip");
+      inp.oninput = () => {
+        k.key = inp.value.trim(); k.bad = false; k.daily = {};
+        persist();
+        const [l, c] = keyChip(k, i);        // نحدّث الحالة فقط دون إعادة رسم القائمة
+        chip.textContent = l; chip.className = "chip " + c;
+      };
+      el.querySelector(".eye").onclick = () => { inp.type = inp.type === "password" ? "text" : "password"; };
+      el.querySelector(".switch input").onchange = (e) => { k.on = e.target.checked; persist(); renderKeys(); };
+      el.querySelector(".play").onclick = () => { START = i; k.on = true; persist(); renderKeys(); };
+      el.querySelector(".reset").onclick = () => { k.bad = false; k.daily = {}; k.temp = false; persist(); renderKeys(); };
+      el.querySelector(".del").onclick = () => {
+        if (KEYS.length > 1 && !confirm(`حذف المفتاح ${i + 1}؟`)) return;
+        KEYS.splice(i, 1);
+        if (!KEYS.length) KEYS.push({ key: "", on: true, daily: {} });
+        if (START >= i && START > 0) START--;
+        persist(); renderKeys();
+      };
+      box.appendChild(el);
+    });
+  }
 
   function loadSettings() {
     let s = {};
     try { s = JSON.parse(Android.loadSettings() || "{}"); } catch (e) {}
+    KEYS = Array.isArray(s.keys) ? s.keys : (s.key ? [{ key: s.key, on: true, daily: {} }] : []);
+    if (!KEYS.length) KEYS.push({ key: "", on: true, daily: {} });
+    KEYS.forEach((k) => { k.daily = k.daily || {}; k.temp = false; });
+    START = s.start || 0;
     s = Object.assign({}, DEFAULTS, s);
-    $("key").value = s.key; $("voice").value = s.voice; $("model").value = s.model;
+    $("voice").value = s.voice; $("model").value = s.model;
     $("style").value = s.style; $("chunk").value = s.chunk;
-    if (!s.key) $("settingsCard").open = true;
+    if (!KEYS.some((k) => k.key)) $("settingsCard").open = true;
+    renderKeys();
     updateStats();
   }
 
@@ -160,22 +271,105 @@
     let chunk = parseInt($("chunk").value, 10);
     if (!(chunk >= 300)) chunk = 2000;
     chunk = Math.min(5000, chunk);
-    return { key: $("key").value.trim(), voice: $("voice").value, model: $("model").value,
+    return { keys: KEYS, start: START, voice: $("voice").value, model: $("model").value,
              style: $("style").value.trim() || DEFAULTS.style, chunk };
   }
 
+  function persist() {
+    const s = readSettings();
+    s.keys = KEYS.map((k) => ({ key: k.key, on: k.on, daily: k.daily || {}, bad: !!k.bad }));
+    Android.saveSettings(JSON.stringify(s));
+  }
+
   function saveSettings(quiet) {
-    Android.saveSettings(JSON.stringify(readSettings()));
+    persist();
     if (!quiet) { onLog("✓ حُفظت الإعدادات."); $("settingsCard").open = false; }
+  }
+
+  /** المفاتيح المفعّلة بترتيب الاستعمال: من زر ▶ ثم الدوران */
+  function keysForRun() {
+    const out = [];
+    const today = quotaDay();
+    for (let n = 0; n < KEYS.length; n++) {
+      const i = (START + n) % KEYS.length;
+      const k = KEYS[i];
+      if (!k.on || !k.key || k.bad) continue;
+      const daily = Object.keys(k.daily || {}).filter((m) => k.daily[m] === today);
+      out.push({ key: k.key, ui: i, daily });
+    }
+    return out;
+  }
+
+  // ---- حالة المفاتيح أثناء العمل (من التطبيق)
+  function onKeyStatus(ui, status, model) {
+    const k = KEYS[ui];
+    if (!k) return;
+    if (status === "active") RUNNING = ui;
+    else if (status === "daily") { k.daily = k.daily || {}; k.daily[model] = quotaDay(); if (RUNNING === ui) RUNNING = -1; }
+    else if (status === "temp") { k.temp = true; if (RUNNING === ui) RUNNING = -1; }
+    else if (status === "bad") { k.bad = true; if (RUNNING === ui) RUNNING = -1; }
+    else if (status === "ok") k.temp = false;
+    persist();
+    renderKeys();
+  }
+
+  // يفصل السكريبت: العنوان يُتجاهل، أقسام «التعليمات / لا تُقرأ» تُرسل كتعليمات، والباقي يُقرأ
+  const HEADER = /^\s*[═=─━]{2,}\s*(.*?)\s*[═=─━]{2,}\s*$|^\s*[═=─━]{3,}\s*$/;
+  const SKIP = /لا\s*[تي]ُ?قرأ|تعليمات|ملاحظات|instructions|do not read/i;
+  // سطر كامل بين أقواس مربعة = علامة مشهد للمونتاج، لا تُقرأ ولا تُرسل
+  const MARKER = /^\s*\[[^\]]*\]\s*$/;
+  function cleanRead(lines) {
+    let markers = 0;
+    const out = lines.filter((l) => { if (MARKER.test(l)) { markers++; return false; } return true; })
+      // علامات المشاهد داخل السطر نفسه، مثل: [المشهد 3 — 00:45] النص…
+      .map((l) => l.replace(/\[[^\]]*(مشهد|ثانية|ثوان|دقيقة|\d)[^\]]*\]/g, () => { markers++; return ""; }));
+    // العلامات الصوتية: Gemini يفهمها بين < > فقط
+    const TAGS = [[/وقفة\s*طويلة|توقف\s*طويل/, "<long pause>"], [/وقفة|توقف|سكتة/, "<short pause>"],
+                  [/تنهيدة|تنهد/, "<sigh>"], [/ضحك/, "<laugh>"], [/شهقة|شهق/, "<gasp>"], [/نفس|تنفس/, "<breath>"]];
+    const text = out.join("\n").replace(/\[([^\]]{1,30})\]/g, (all, inner) => {
+      for (const [re, tag] of TAGS) if (re.test(inner)) return tag;
+      markers++;
+      return "";   // أي علامة أخرى بين [ ] تُحذف حتى لا تُربك النموذج
+    });
+    return { text: text.replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n").trim(), markers };
+  }
+
+  // وصف أسلوب قصير من أول سطر في التعليمات (التعليمات الطويلة تُربك نموذج الصوت)
+  function shortStyle(instr, fallback) {
+    const first = instr.split("\n").map((l) => l.replace(/^[\s\-•*]+/, "").trim()).find((l) => l.length > 5);
+    return (first || fallback).slice(0, 200);
+  }
+
+  function parseScript(raw) {
+    const lines = raw.replace(/\r/g, "").split("\n");
+    if (!lines.some((l) => HEADER.test(l))) {
+      const c = cleanRead(lines);
+      return { read: c.text, instr: "", split: false, markers: c.markers };
+    }
+    const read = [], instr = [];
+    let mode = "title";
+    for (const line of lines) {
+      const m = line.match(HEADER);
+      if (m) { mode = SKIP.test(m[1] || "") ? "instr" : "read"; continue; }
+      if (mode === "read") read.push(line);
+      else if (mode === "instr") instr.push(line);
+    }
+    const c = cleanRead(read);
+    return { read: c.text, instr: instr.join("\n").trim(), split: true, markers: c.markers };
   }
 
   function updateStats() {
     const t = $("text").value.trim();
     if (!t) { $("stats").textContent = ""; return; }
-    const words = t.split(/\s+/).length;
-    const parts = Math.max(1, Math.ceil(t.length / readSettings().chunk));
+    const p = parseScript(t);
+    const words = p.read ? p.read.split(/\s+/).length : 0;
+    const parts = Math.max(1, Math.ceil(p.read.length / readSettings().chunk));
     const mins = (words / 130).toFixed(1);
-    $("stats").textContent = `${words} كلمة • حوالي ${mins} دقيقة كلام • ≈ ${parts} طلب`;
+    let s = `سيُقرأ ${words} كلمة • حوالي ${mins} دقيقة كلام • ≈ ${parts} طلب`;
+    if (p.split) s += `\n✓ اكتُشفت أقسام: العنوان لن يُقرأ` +
+                      (p.instr ? `، وقسم التعليمات لن يُقرأ.\n🎭 الأسلوب: ${shortStyle(p.instr, readSettings().style)}` : ".");
+    if (p.markers) s += `\n✓ حُذفت ${p.markers} علامة مشهد [ … ] لن تُقرأ.`;
+    $("stats").textContent = s;
   }
 
   // ---- تُستدعى من التطبيق
@@ -188,6 +382,7 @@
   }
   function onProgress(p) { $("bar").style.width = p + "%"; }
   function onDone(r) {
+    RUNNING = -1; KEYS.forEach((k) => { k.temp = false; }); renderKeys();
     $("start").disabled = false;
     $("start").textContent = "3) ابدأ التعليق الصوتي";
     $("audioPath").textContent = r.audio;
@@ -197,15 +392,18 @@
     $("result").scrollIntoView({ behavior: "smooth" });
   }
   function onError(m) {
+    RUNNING = -1; KEYS.forEach((k) => { k.temp = false; }); renderKeys();
     $("start").disabled = false;
     $("start").textContent = "3) ابدأ التعليق الصوتي";
     alert("خطأ:\n" + m);
   }
 
   // ---- الأزرار
-  $("eye").onclick = () => {
-    const k = $("key"); const show = k.type === "password";
-    k.type = show ? "text" : "password"; $("eye").textContent = show ? "إخفاء" : "إظهار";
+  $("addKey").onclick = () => {
+    KEYS.push({ key: "", on: true, daily: {} });
+    persist(); renderKeys();
+    const inputs = document.querySelectorAll("#keys input[type=password]");
+    inputs[inputs.length - 1].focus();
   };
   $("save").onclick = () => saveSettings(false);
   $("pickVideo").onclick = () => Android.pickVideo();
@@ -217,10 +415,19 @@
 
   $("start").onclick = () => {
     const s = readSettings();
-    const text = $("text").value.trim();
-    if (!s.key) { $("settingsCard").open = true; return alert("ضع مفتاح API في الإعدادات أولًا."); }
-    if (!text) return alert("اكتب نص التعليق أو حمّله من ملف.");
+    const p = parseScript($("text").value);
+    const text = p.read;
+    if (!text) return alert("لا يوجد نص للقراءة. اكتب نص التعليق أو حمّله من ملف.");
+    const keys = keysForRun();
+    if (!keys.length) {
+      $("settingsCard").open = true;
+      return alert(KEYS.some((k) => k.key && k.on)
+        ? "كل المفاتيح المفعّلة نفد رصيدها أو غير صالحة. أضف مفتاحًا آخر أو اضغط ↺ لإعادة حالته."
+        : "أضف مفتاح API وفعّله في الإعدادات أولًا.");
+    }
     saveSettings(true);
+    if (p.instr) s.style = shortStyle(p.instr, s.style);
+    s.keys = keys;
     $("result").style.display = "none";
     $("log").textContent = "";
     onProgress(3);

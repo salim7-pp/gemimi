@@ -94,6 +94,11 @@ public class MainActivity extends Activity {
         js("onProgress(" + p + ")");
     }
 
+    /** status: active | daily | temp | bad | ok */
+    void keyStatus(int ui, String status, String model) {
+        js("onKeyStatus(" + ui + "," + JSONObject.quote(status) + "," + JSONObject.quote(model) + ")");
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -212,7 +217,7 @@ public class MainActivity extends Activity {
                 try {
                     JSONObject o = new JSONObject(json);
                     Engine.Result r = new Engine(MainActivity.this).run(
-                            o.getString("key").trim(),
+                            o.getJSONArray("keys"),
                             o.getString("model"),
                             o.getString("voice"),
                             o.getString("style"),
