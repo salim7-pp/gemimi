@@ -15,7 +15,11 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.content.ContentValues;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -31,6 +35,7 @@ public class MainActivity extends Activity implements Job.Listener {
 
     private static final int PICK_VIDEO = 1;
     private static final int PICK_TEXT = 2;
+    private static final int PICK_BACKUP = 3;
 
     private WebView web;
     private Uri videoUri;
@@ -45,6 +50,7 @@ public class MainActivity extends Activity implements Job.Listener {
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
+        web.setWebChromeClient(new WebChromeClient());
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView v, String url) {
@@ -168,6 +174,16 @@ public class MainActivity extends Activity implements Job.Listener {
         Uri u = data.getData();
         if (requestCode == PICK_VIDEO) {
             setVideo(u);
+        } else if (requestCode == PICK_BACKUP) {
+            try (InputStream in = getContentResolver().openInputStream(u)) {
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] b = new byte[8192];
+                int n;
+                while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+                js("onBackupLoaded(" + JSONObject.quote(decode(bo.toByteArray())) + ")");
+            } catch (Exception e) {
+                js("alert(" + JSONObject.quote("تعذّر قراءة النسخة الاحتياطية: " + e.getMessage()) + ")");
+            }
         } else if (requestCode == PICK_TEXT) {
             try (InputStream in = getContentResolver().openInputStream(u)) {
                 ByteArrayOutputStream bo = new ByteArrayOutputStream();
@@ -229,6 +245,46 @@ public class MainActivity extends Activity implements Job.Listener {
         public void clearVideo() {
             videoUri = null;
             videoName = null;
+        }
+
+        /** نسخة احتياطية من المفاتيح في مجلد التنزيلات (تبقى حتى لو حُذف التطبيق) */
+        @JavascriptInterface
+        public String backupKeys(String json) {
+            String name = "Gemini_keys_backup.json";
+            String folder = Environment.DIRECTORY_DOWNLOADS + "/GeminiVoiceover";
+            SharedPreferences sp = getSharedPreferences("settings", Context.MODE_PRIVATE);
+            byte[] data = json.getBytes(StandardCharsets.UTF_8);
+            String saved = sp.getString("backupUri", null);
+            if (saved != null) {                       // نكتب فوق نفس الملف
+                try (java.io.OutputStream os = getContentResolver().openOutputStream(Uri.parse(saved), "wt")) {
+                    os.write(data);
+                    return "Download/GeminiVoiceover/" + name;
+                } catch (Exception ignored) {
+                }
+            }
+            try {
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                cv.put(MediaStore.MediaColumns.MIME_TYPE, "application/json");
+                cv.put(MediaStore.MediaColumns.RELATIVE_PATH, folder);
+                Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) return "";
+                try (java.io.OutputStream os = getContentResolver().openOutputStream(uri, "wt")) {
+                    os.write(data);
+                }
+                sp.edit().putString("backupUri", uri.toString()).apply();
+                return "Download/GeminiVoiceover/" + name;
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void pickBackup() {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            startActivityForResult(i, PICK_BACKUP);
         }
 
         @JavascriptInterface

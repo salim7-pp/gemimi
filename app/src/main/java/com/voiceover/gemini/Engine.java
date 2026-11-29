@@ -104,7 +104,7 @@ class Engine {
 
     /** keysJson: [{"key":"...","ui":0,"daily":["model",...]}, ...] بترتيب الاستعمال */
     Result run(JSONArray keysJson, String model, String voice, String style, int chunk,
-               String text, Uri videoUri, String videoName) throws Exception {
+               JSONArray scenesJson, String text, boolean fit, Uri videoUri, String videoName) throws Exception {
         for (int i = 0; i < keysJson.length(); i++) {
             JSONObject o = keysJson.getJSONObject(i);
             String k = o.optString("key", "").trim();
@@ -118,23 +118,41 @@ class Engine {
         if (text.trim().isEmpty()) throw new Exception("نص التعليق فارغ.");
         cb.log("المفاتيح المفعّلة: " + keys.size() + " — البداية بالمفتاح " + (keys.get(0).ui + 1));
 
-        List<String> parts = split(text, chunk);
-        cb.log("قُسّم النص إلى " + parts.size() + " جزء (= " + parts.size() + " طلب على الأقل).");
+        // المشاهد (مع مدة كل مشهد إن وُجدت في السكريبت)
+        List<Timeline.Scene> scenes = new ArrayList<>();
+        if (scenesJson != null) {
+            for (int i = 0; i < scenesJson.length(); i++) {
+                JSONObject o = scenesJson.getJSONObject(i);
+                String t = o.optString("text", "").trim();
+                if (!t.isEmpty()) scenes.add(new Timeline.Scene(t, o.optDouble("sec", 0)));
+            }
+        }
+        if (scenes.isEmpty()) scenes.add(new Timeline.Scene(text.trim(), 0));
+        List<Timeline.Group> groups = Timeline.group(scenes, chunk);
+        cb.log("المشاهد: " + scenes.size() + " — تُرسل على " + groups.size() + " دفعة (= " + groups.size() + " طلب على الأقل).");
+
+        double videoSec = 0;
+        if (videoUri != null && fit) {
+            videoSec = videoDuration(videoUri);
+            if (videoSec <= 0) cb.log("⚠️ تعذّرت قراءة مدة الفيديو — لن تتم المطابقة.");
+        }
 
         // وصف الأسلوب يجب أن يكون قصيرًا، وإلا ظن النموذج أن المطلوب ردّ نصي
         String styleDesc = style.trim().replaceAll("[:：\\s]+$", "");
         if (styleDesc.length() > 220) styleDesc = styleDesc.substring(0, 220);
         cb.log("الأسلوب: " + styleDesc);
 
-        ByteArrayOutputStream pcm = new ByteArrayOutputStream();
-        byte[] silence = new byte[2 * 7200]; // 0.3 ثانية
-        for (int i = 0; i < parts.size(); i++) {
-            cb.log("[" + (i + 1) + "/" + parts.size() + "] توليد الصوت…");
-            byte[] audio = speak(model, voice, styleDesc, parts.get(i));
-            pcm.write(audio);
-            pcm.write(silence);
-            cb.progress(10 + 70 * (i + 1) / parts.size());
+        List<short[]> audio = new ArrayList<>();
+        for (int i = 0; i < groups.size(); i++) {
+            cb.log("[" + (i + 1) + "/" + groups.size() + "] توليد الصوت — " + groups.get(i).label() + "…");
+            audio.add(toShorts(speak(model, voice, styleDesc, groups.get(i).text())));
+            cb.progress(10 + 65 * (i + 1) / groups.size());
         }
+
+        if (videoSec > 0) cb.log("مطابقة الصوت مع الفيديو…");
+        short[] timeline = Timeline.place(audio, groups, sampleRate, videoSec, cb::log);
+        cb.progress(80);
+        byte[] pcmBytes = toBytes(timeline);
 
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
         String base = videoName != null ? videoName.replaceAll("\\.[^.]*$", "") : "voiceover";
@@ -143,7 +161,7 @@ class Engine {
         File cache = ctx.getCacheDir();
         File m4a = new File(cache, "voice.m4a");
         cb.log("تحويل الصوت إلى M4A…");
-        encodeAac(pcm.toByteArray(), sampleRate, m4a);
+        encodeAac(pcmBytes, sampleRate, m4a);
         cb.progress(88);
 
         Result r = new Result();
@@ -167,6 +185,37 @@ class Engine {
         m4a.delete();
         cb.progress(100);
         return r;
+    }
+
+    private double videoDuration(Uri uri) {
+        android.media.MediaMetadataRetriever mr = new android.media.MediaMetadataRetriever();
+        try {
+            mr.setDataSource(ctx, uri);
+            String d = mr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION);
+            return d == null ? 0 : Long.parseLong(d) / 1000.0;
+        } catch (Exception e) {
+            return 0;
+        } finally {
+            try {
+                mr.release();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    static short[] toShorts(byte[] b) {
+        short[] s = new short[b.length / 2];
+        for (int i = 0; i < s.length; i++) s[i] = (short) ((b[2 * i] & 0xff) | (b[2 * i + 1] << 8));
+        return s;
+    }
+
+    static byte[] toBytes(short[] s) {
+        byte[] b = new byte[s.length * 2];
+        for (int i = 0; i < s.length; i++) {
+            b[2 * i] = (byte) s[i];
+            b[2 * i + 1] = (byte) (s[i] >> 8);
+        }
+        return b;
     }
 
     // ------------------------------------------------------------------ النص

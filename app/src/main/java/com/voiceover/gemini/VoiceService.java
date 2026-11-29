@@ -91,7 +91,9 @@ public class VoiceService extends Service {
                         o.getString("voice"),
                         o.getString("style"),
                         o.getInt("chunk"),
+                        o.optJSONArray("scenes"),
                         o.getString("text"),
+                        o.optBoolean("fit", true),
                         video,
                         videoName);
                 Job.done(r);

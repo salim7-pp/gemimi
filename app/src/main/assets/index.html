@@ -85,6 +85,11 @@
   .switch input:checked + span { background: var(--ok); }
   .switch input:checked + span::before { transform: translateX(-20px); }
   #addKey { width: 100%; border-style: dashed; margin-top: 10px; }
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; margin-top: 8px; }
+  .grid3 button { padding: 10px 4px; font-size: 13px; }
+  #bulkBox { margin-top: 8px; }
+  label.check { display: flex; align-items: center; gap: 10px; color: var(--text); font-size: 15px; margin: 12px 0 0; }
+  label.check input { width: 22px; height: 22px; accent-color: var(--accent); flex: 0 0 auto; }
 </style>
 </head>
 <body>
@@ -99,6 +104,17 @@
     <label>مفاتيح API</label>
     <div class="keys" id="keys"></div>
     <button id="addKey" type="button">＋ إضافة مفتاح</button>
+    <div class="grid3">
+      <button id="bulkBtn" type="button">📋 لصق مفاتيح</button>
+      <button id="backupBtn" type="button">💾 حفظ نسخة</button>
+      <button id="restoreBtn" type="button">📂 استعادة</button>
+    </div>
+    <div id="bulkBox" style="display:none">
+      <textarea id="bulkText" style="min-height:120px;direction:ltr;text-align:left"
+        placeholder="الصق هنا كل المفاتيح، كل مفتاح في سطر (يمكن أن يكون معها إيميلات أو كلام آخر)"></textarea>
+      <button id="bulkAdd" type="button" style="width:100%;margin-top:8px">إضافة المفاتيح</button>
+    </div>
+    <div class="hint" id="backupState"></div>
     <div class="hint">
       ▶ = ابدأ بهذا المفتاح. المفتاح الأخضر مفعّل. عندما ينفد رصيد مفتاح، ينتقل التطبيق تلقائيًا إلى التالي.<br>
       مهم: الرصيد محسوب على <b>المشروع</b> في Google، فالمفاتيح من نفس المشروع تتشارك نفس الرصيد.
@@ -140,6 +156,11 @@
       <button id="clearVideo" type="button" class="small" style="display:none">✕</button>
     </div>
     <div class="file" id="videoName"></div>
+    <label class="check" id="fitRow" style="display:none">
+      <input type="checkbox" id="fit" checked>
+      <span>⏱️ مطابقة الصوت مع الفيديو بالضبط</span>
+    </label>
+    <div class="hint" id="fitHint" style="display:none"></div>
     <div class="hint">بدون فيديو يُنتج ملف الصوت فقط. يمكنك أيضًا مشاركة فيديو من المعرض إلى هذا التطبيق.</div>
   </section>
 
@@ -291,6 +312,7 @@
     s = Object.assign({}, DEFAULTS, s);
     $("voice").value = s.voice; $("model").value = s.model;
     $("style").value = s.style; $("chunk").value = s.chunk;
+    $("fit").checked = s.fit !== false;
     if (!KEYS.some((k) => k.key)) $("settingsCard").open = true;
     renderKeys();
     updateStats();
@@ -300,7 +322,7 @@
     let chunk = parseInt($("chunk").value, 10);
     if (!(chunk >= 300)) chunk = 2000;
     chunk = Math.min(5000, chunk);
-    return { keys: KEYS, start: START, voice: $("voice").value, model: $("model").value,
+    return { fit: $("fit").checked, keys: KEYS, start: START, voice: $("voice").value, model: $("model").value,
              style: $("style").value.trim() || DEFAULTS.style, chunk };
   }
 
@@ -317,6 +339,64 @@
     const s = readSettings();
     s.keys = KEYS.map((k) => ({ key: k.key, on: k.on, daily: k.daily || {}, bad: !!k.bad, stats: todayStats(k) }));
     Android.saveSettings(JSON.stringify(s));
+    scheduleBackup();
+  }
+
+  // ---- النسخة الاحتياطية: ملف في التنزيلات يبقى حتى لو حُذف التطبيق
+  let backupTimer = null;
+  function backupNow(manual) {
+    const keys = KEYS.filter((k) => k.key).map((k) => ({ key: k.key, on: k.on }));
+    if (!keys.length) { if (manual) alert("لا توجد مفاتيح لحفظها."); return; }   // لا نكتب نسخة فارغة أبدًا
+    const s = readSettings();
+    const data = { app: "GeminiVoiceover", saved: new Date().toISOString(), keys,
+                   voice: s.voice, model: s.model, style: s.style, chunk: s.chunk };
+    let path = "";
+    try { path = Android.backupKeys(JSON.stringify(data, null, 2)); } catch (e) {}
+    $("backupState").textContent = path
+      ? `💾 نسخة احتياطية تلقائية (${keys.length} مفتاح): ${path}`
+      : "⚠️ تعذّر حفظ النسخة الاحتياطية.";
+    if (manual && path) alert(`✓ حُفظت ${keys.length} مفاتيح في:\n${path}\n\nإذا حذفت التطبيق يومًا، استعملها بزر «📂 استعادة».`);
+  }
+  function scheduleBackup() {
+    clearTimeout(backupTimer);
+    backupTimer = setTimeout(() => backupNow(false), 1500);
+  }
+
+  // يستخرج المفاتيح من أي نص (حتى لو كان معها إيميلات أو كلام)
+  function extractKeys(text) {
+    let found = text.match(/AIza[0-9A-Za-z_\-]{20,}|AQ\.[0-9A-Za-z_\-.]{10,}/g) || [];
+    if (!found.length) found = text.split(/[\s,;]+/).filter((t) => t.length >= 30 && !/[^\x21-\x7E]/.test(t));
+    return [...new Set(found.map((k) => k.trim()))];
+  }
+
+  function addKeys(list) {
+    sync();
+    KEYS = KEYS.filter((k) => k.key);                       // نحذف الخانات الفارغة
+    let added = 0;
+    for (const key of list) {
+      if (KEYS.some((k) => k.key === key)) continue;
+      KEYS.push({ key, on: true, daily: {} });
+      added++;
+    }
+    if (!KEYS.length) KEYS.push({ key: "", on: true, daily: {} });
+    persist(); renderKeys();
+    return added;
+  }
+
+  function onBackupLoaded(text) {
+    let list = [], data = null;
+    try { data = JSON.parse(text); list = (data.keys || []).map((k) => (typeof k === "string" ? k : k.key)).filter(Boolean); }
+    catch (e) { list = extractKeys(text); }
+    if (!list.length) return alert("لم أجد أي مفتاح في هذا الملف.");
+    const added = addKeys(list);
+    if (data) {
+      if (data.voice) $("voice").value = data.voice;
+      if (data.model) $("model").value = data.model;
+      if (data.style) $("style").value = data.style;
+      if (data.chunk) $("chunk").value = data.chunk;
+      persist();
+    }
+    alert(`✓ تمت الاستعادة: أُضيف ${added} مفتاح` + (list.length > added ? ` (${list.length - added} موجود مسبقًا)` : ""));
   }
 
   function saveSettings(quiet) {
@@ -379,6 +459,49 @@
     return (first || fallback).slice(0, 200);
   }
 
+  // مدة المشهد من علامته: «نحو 11 ثانية»، «1.5 دقيقة»، «00:10–00:21»
+  function parseSec(label) {
+    const t = label.replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[٫,]/g, ".");
+    const range = t.match(/(\d+):(\d{2})\s*[-–—]\s*(\d+):(\d{2})/);
+    if (range) return (+range[3] * 60 + +range[4]) - (+range[1] * 60 + +range[2]);
+    const m = t.match(/(\d+(?:\.\d+)?)\s*(دقيقة|دقائق|دقيقه|min)/);
+    const sec = t.match(/(\d+(?:\.\d+)?)\s*(ثانية|ثانيه|ثوان|ثواني|ث(?![\u0600-\u06FF])|sec|s\b)/);
+    return (m ? +m[1] * 60 : 0) + (sec ? +sec[1] : 0);
+  }
+
+  /** المشاهد للقراءة مع مدة كل مشهد في الفيديو (لمطابقة الصوت) */
+  function parseScenes(raw) {
+    const lines = raw.replace(/\r/g, "").split("\n");
+    let body = lines;
+    if (lines.some((l) => HEADER.test(l))) {
+      body = []; let mode = "title";
+      for (const line of lines) {
+        const m = line.match(HEADER);
+        if (m) { mode = SKIP.test(m[1] || "") ? "instr" : "read"; continue; }
+        if (mode === "read") body.push(line);
+      }
+    }
+    const scenes = []; let cur = null;
+    for (const l of body) {
+      const m = l.match(/^\s*\[([^\]]*)\]\s*(.*)$/);
+      if (m && /مشهد|ثانية|ثوان|دقيقة|scene|\d|[٠-٩]/i.test(m[1])) {
+        cur = { lines: m[2].trim() ? [m[2]] : [], sec: parseSec(m[1]) };
+        scenes.push(cur);
+        continue;
+      }
+      if (!cur) { cur = { lines: [], sec: 0 }; scenes.push(cur); }
+      cur.lines.push(l);
+    }
+    const out = scenes.map((x) => ({ text: cleanRead(x.lines).text, sec: x.sec })).filter((x) => x.text);
+    // مشاهد بلا مدة: نقدّرها من سرعة الكلام في المشاهد الأخرى
+    const known = out.filter((x) => x.sec > 0);
+    if (known.length && known.length < out.length) {
+      const rate = known.reduce((a, x) => a + x.sec, 0) / known.reduce((a, x) => a + x.text.length, 0);
+      out.forEach((x) => { if (!(x.sec > 0)) x.sec = Math.max(1, x.text.length * rate); });
+    }
+    return out;
+  }
+
   function parseScript(raw) {
     const lines = raw.replace(/\r/g, "").split("\n");
     if (!lines.some((l) => HEADER.test(l))) {
@@ -397,6 +520,20 @@
     return { read: c.text, instr: instr.join("\n").trim(), split: true, markers: c.markers };
   }
 
+  function updateFitHint() {
+    const has = !!$("videoName").textContent;
+    $("fitRow").style.display = has ? "" : "none";
+    const t = $("text").value.trim();
+    if (!has || !$("fit").checked || !t) { $("fitHint").style.display = "none"; return; }
+    const sc = parseScenes(t);
+    const withSec = sc.filter((x) => x.sec > 0).length;
+    const total = sc.reduce((a, x) => a + (x.sec || 0), 0);
+    $("fitHint").style.display = "";
+    $("fitHint").textContent = withSec
+      ? `كل مشهد من ${sc.length} مشهد سيوضع في وقته داخل الفيديو (مدد السكريبت ≈ ${Math.floor(total / 60)}:${String(Math.round(total % 60)).padStart(2, "0")}، تُضبط على مدة الفيديو الحقيقية). الكلام يُسرَّع قليلًا عند الحاجة دون تغيير الصوت.`
+      : "لا توجد مدد مشاهد في النص، فسيُضبط طول الصوت كله ليساوي مدة الفيديو.";
+  }
+
   function updateStats() {
     const t = $("text").value.trim();
     if (!t) { $("stats").textContent = ""; return; }
@@ -409,10 +546,11 @@
                       (p.instr ? `، وقسم التعليمات لن يُقرأ.\n🎭 الأسلوب: ${shortStyle(p.instr, readSettings().style)}` : ".");
     if (p.markers) s += `\n✓ حُذفت ${p.markers} علامة مشهد [ … ] لن تُقرأ.`;
     $("stats").textContent = s;
+    updateFitHint();
   }
 
   // ---- تُستدعى من التطبيق
-  function onVideoPicked(name) { $("videoName").textContent = "✓ " + name; $("clearVideo").style.display = ""; }
+  function onVideoPicked(name) { $("videoName").textContent = "✓ " + name; $("clearVideo").style.display = ""; updateFitHint(); }
   function onTextLoaded(t) { $("text").value = t; updateStats(); }
   function onLog(m) {
     const l = $("log");
@@ -463,13 +601,27 @@
     const inputs = document.querySelectorAll("#keys input[type=password]");
     inputs[inputs.length - 1].focus();
   };
+  $("bulkBtn").onclick = () => {
+    const b = $("bulkBox"); b.style.display = b.style.display === "none" ? "" : "none";
+    if (b.style.display === "") $("bulkText").focus();
+  };
+  $("bulkAdd").onclick = () => {
+    const list = extractKeys($("bulkText").value);
+    if (!list.length) return alert("لم أجد أي مفتاح في النص الملصوق.");
+    const added = addKeys(list);
+    $("bulkText").value = ""; $("bulkBox").style.display = "none";
+    alert(`✓ أُضيف ${added} مفتاح` + (list.length > added ? ` (${list.length - added} موجود مسبقًا)` : ""));
+  };
+  $("backupBtn").onclick = () => { sync(); backupNow(true); };
+  $("restoreBtn").onclick = () => Android.pickBackup();
   $("save").onclick = () => saveSettings(false);
   $("pickVideo").onclick = () => Android.pickVideo();
-  $("clearVideo").onclick = () => { Android.clearVideo(); $("videoName").textContent = ""; $("clearVideo").style.display = "none"; };
+  $("clearVideo").onclick = () => { Android.clearVideo(); $("videoName").textContent = ""; $("clearVideo").style.display = "none"; updateFitHint(); };
   $("pickText").onclick = () => Android.pickText();
   $("clearText").onclick = () => { $("text").value = ""; updateStats(); };
   $("text").oninput = updateStats;
   $("chunk").oninput = updateStats;
+  $("fit").onchange = () => { updateFitHint(); persist(); };
 
   $("start").onclick = () => {
     const s = readSettings();
@@ -487,6 +639,8 @@
     saveSettings(true);
     if (p.instr) s.style = shortStyle(p.instr, s.style);
     s.keys = keys;
+    s.scenes = parseScenes($("text").value);
+    s.fit = $("fit").checked;
     $("result").style.display = "none";
     $("log").textContent = "";
     onProgress(3);
