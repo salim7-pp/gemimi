@@ -36,6 +36,9 @@ public class MainActivity extends Activity implements Job.Listener {
     private static final int PICK_VIDEO = 1;
     private static final int PICK_TEXT = 2;
     private static final int PICK_BACKUP = 3;
+    private static final int PICK_AUDIO = 4;
+    private Uri audioUri;
+    private String audioName;
 
     private WebView web;
     private Uri videoUri;
@@ -174,6 +177,10 @@ public class MainActivity extends Activity implements Job.Listener {
         Uri u = data.getData();
         if (requestCode == PICK_VIDEO) {
             setVideo(u);
+        } else if (requestCode == PICK_AUDIO) {
+            audioUri = u;
+            audioName = displayName(u);
+            js("onAudioPicked(" + JSONObject.quote(audioName) + ")");
         } else if (requestCode == PICK_BACKUP) {
             try (InputStream in = getContentResolver().openInputStream(u)) {
                 ByteArrayOutputStream bo = new ByteArrayOutputStream();
@@ -280,6 +287,20 @@ public class MainActivity extends Activity implements Job.Listener {
         }
 
         @JavascriptInterface
+        public void pickAudio() {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("audio/*");
+            startActivityForResult(i, PICK_AUDIO);
+        }
+
+        @JavascriptInterface
+        public void clearAudio() {
+            audioUri = null;
+            audioName = null;
+        }
+
+        @JavascriptInterface
         public void pickBackup() {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -335,10 +356,19 @@ public class MainActivity extends Activity implements Job.Listener {
             }
             Intent i = new Intent(MainActivity.this, VoiceService.class);
             i.putExtra(VoiceService.EXTRA_JSON, json);
+            ClipData clip = null;
             if (videoUri != null) {
                 i.setData(videoUri);
                 i.putExtra(VoiceService.EXTRA_VIDEO_NAME, videoName);
-                i.setClipData(ClipData.newRawUri("video", videoUri));
+                clip = ClipData.newRawUri("video", videoUri);
+            }
+            if (audioUri != null) {                    // وضع الملف الصوتي الجاهز
+                i.putExtra(VoiceService.EXTRA_AUDIO, audioUri.toString());
+                if (clip == null) clip = ClipData.newRawUri("audio", audioUri);
+                else clip.addItem(new ClipData.Item(audioUri));
+            }
+            if (clip != null) {
+                i.setClipData(clip);
                 i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             }
             startForegroundService(i);

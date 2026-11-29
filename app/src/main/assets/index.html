@@ -88,6 +88,8 @@
   .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; margin-top: 8px; }
   .grid3 button { padding: 10px 4px; font-size: 13px; }
   #bulkBox { margin-top: 8px; }
+  .audio-box { border: 1px dashed var(--line); border-radius: 12px; padding: 10px; margin-bottom: 10px; }
+  .audio-box.on { border-style: solid; border-color: var(--accent); }
   label.check { display: flex; align-items: center; gap: 10px; color: var(--text); font-size: 15px; margin: 12px 0 0; }
   label.check input { width: 22px; height: 22px; accent-color: var(--accent); flex: 0 0 auto; }
 </style>
@@ -165,7 +167,15 @@
   </section>
 
   <section class="card">
-    <h2><span class="num">2</span> نص التعليق</h2>
+    <h2><span class="num">2</span> <span id="textTitle">نص التعليق</span></h2>
+    <div class="audio-box">
+      <div class="row">
+        <button id="pickAudio" type="button">🎧 عندي ملف صوتي جاهز</button>
+        <button id="clearAudio" type="button" class="small" style="display:none">✕</button>
+      </div>
+      <div class="file" id="audioName"></div>
+      <div class="hint" id="audioHint">اختياري: إذا كان التعليق الصوتي جاهزًا (mp3، m4a، wav…) يضبطه التطبيق على الفيديو بدون Gemini وبدون أي طلب.</div>
+    </div>
     <textarea id="text" placeholder="الصق هنا الكلام الذي سيُقرأ في الفيديو…"></textarea>
     <div class="row" style="margin-top:8px">
       <button id="pickText" type="button">📄 تحميل ملف نص</button>
@@ -522,9 +532,14 @@
 
   function updateFitHint() {
     const has = !!$("videoName").textContent;
-    $("fitRow").style.display = has ? "" : "none";
+    $("fitRow").style.display = has && !AUDIO ? "" : "none";   // مع الملف الجاهز المطابقة دائمًا مفعّلة
     const t = $("text").value.trim();
-    if (!has || !$("fit").checked || !t) { $("fitHint").style.display = "none"; return; }
+    if (has && AUDIO && !t) {
+      $("fitHint").style.display = "";
+      $("fitHint").textContent = "سيُضبط طول الملف الصوتي كله ليساوي مدة الفيديو. لتطابق كل مشهد بوقته، الصق السكريبت بمدد المشاهد في الخطوة 2.";
+      return;
+    }
+    if (!has || (!AUDIO && !$("fit").checked) || !t) { $("fitHint").style.display = "none"; return; }
     const sc = parseScenes(t);
     const withSec = sc.filter((x) => x.sec > 0).length;
     const total = sc.reduce((a, x) => a + (x.sec || 0), 0);
@@ -541,8 +556,9 @@
     const words = p.read ? p.read.split(/\s+/).length : 0;
     const parts = Math.max(1, Math.ceil(p.read.length / readSettings().chunk));
     const mins = (words / 130).toFixed(1);
-    let s = `سيُقرأ ${words} كلمة • حوالي ${mins} دقيقة كلام • ≈ ${parts} طلب`;
-    if (p.split) s += `\n✓ اكتُشفت أقسام: العنوان لن يُقرأ` +
+    let s = AUDIO ? `السكريبت: ${parseScenes(t).length} مشهد • لا يُستهلك أي طلب`
+                  : `سيُقرأ ${words} كلمة • حوالي ${mins} دقيقة كلام • ≈ ${parts} طلب`;
+    if (p.split && !AUDIO) s += `\n✓ اكتُشفت أقسام: العنوان لن يُقرأ` +
                       (p.instr ? `، وقسم التعليمات لن يُقرأ.\n🎭 الأسلوب: ${shortStyle(p.instr, readSettings().style)}` : ".");
     if (p.markers) s += `\n✓ حُذفت ${p.markers} علامة مشهد [ … ] لن تُقرأ.`;
     $("stats").textContent = s;
@@ -558,10 +574,31 @@
     l.scrollTop = l.scrollHeight;
   }
   function onProgress(p) { $("bar").style.width = p + "%"; }
-  const START_LABEL = "3) ابدأ التعليق الصوتي";
+  // ---- وضع الملف الصوتي الجاهز
+  let AUDIO = "";
+  const startLabel = () => AUDIO ? "3) اضبط الصوت مع الفيديو" : "3) ابدأ التعليق الصوتي";
   function setBusy(b) {
     $("start").disabled = b;
-    $("start").textContent = b ? "⏳ يعمل في الخلفية… يمكنك الخروج من التطبيق" : START_LABEL;
+    $("start").textContent = b ? "⏳ يعمل في الخلفية… يمكنك الخروج من التطبيق" : startLabel();
+  }
+  function onAudioPicked(name) {
+    AUDIO = name;
+    $("audioName").textContent = "✓ " + name;
+    $("clearAudio").style.display = "";
+    applyAudioMode();
+  }
+  function applyAudioMode() {
+    const on = !!AUDIO;
+    document.querySelector(".audio-box").classList.toggle("on", on);
+    $("textTitle").textContent = on ? "السكريبت (اختياري)" : "نص التعليق";
+    $("text").placeholder = on
+      ? "اختياري: الصق السكريبت بعلامات المشاهد ومددها مثل [المشهد 3 — نحو 11 ثانية] ليوضع كل مشهد في وقته بالضبط. بدونه يُضبط طول الصوت كله على الفيديو."
+      : "الصق هنا الكلام الذي سيُقرأ في الفيديو…";
+    $("audioHint").textContent = on
+      ? "سيُضبط هذا الملف على الفيديو مباشرة — لن يُرسل أي طلب إلى Gemini ولن يُستهلك أي رصيد."
+      : "اختياري: إذا كان التعليق الصوتي جاهزًا (mp3، m4a، wav…) يضبطه التطبيق على الفيديو بدون Gemini وبدون أي طلب.";
+    if (!$("start").disabled) $("start").textContent = startLabel();
+    updateStats();
   }
 
   function showResult(r) {
@@ -618,6 +655,12 @@
   $("pickVideo").onclick = () => Android.pickVideo();
   $("clearVideo").onclick = () => { Android.clearVideo(); $("videoName").textContent = ""; $("clearVideo").style.display = "none"; updateFitHint(); };
   $("pickText").onclick = () => Android.pickText();
+  $("pickAudio").onclick = () => Android.pickAudio();
+  $("clearAudio").onclick = () => {
+    Android.clearAudio(); AUDIO = "";
+    $("audioName").textContent = ""; $("clearAudio").style.display = "none";
+    applyAudioMode();
+  };
   $("clearText").onclick = () => { $("text").value = ""; updateStats(); };
   $("text").oninput = updateStats;
   $("chunk").oninput = updateStats;
@@ -627,6 +670,19 @@
     const s = readSettings();
     const p = parseScript($("text").value);
     const text = p.read;
+    if (AUDIO) {                                        // ملف صوتي جاهز: بلا Gemini وبلا مفاتيح
+      if (!$("videoName").textContent) return alert("اختر الفيديو أولًا (الخطوة 1) لضبط الصوت عليه.");
+      saveSettings(true);
+      s.keys = [];
+      s.scenes = text ? parseScenes($("text").value) : [];
+      s.fit = true;
+      $("result").style.display = "none";
+      $("log").textContent = "";
+      onProgress(3);
+      setBusy(true);
+      Android.start(JSON.stringify(Object.assign({ text: text || "" }, s)));
+      return;
+    }
     if (!text) return alert("لا يوجد نص للقراءة. اكتب نص التعليق أو حمّله من ملف.");
     sync();
     const keys = keysForRun();

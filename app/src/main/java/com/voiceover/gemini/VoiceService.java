@@ -18,6 +18,7 @@ public class VoiceService extends Service {
 
     static final String EXTRA_JSON = "json";
     static final String EXTRA_VIDEO_NAME = "videoName";
+    static final String EXTRA_AUDIO = "audio";
     private static final String CHANNEL_RUN = "run";
     private static final String CHANNEL_DONE = "done";
     private static final int ID_RUN = 1;
@@ -49,6 +50,8 @@ public class VoiceService extends Service {
         final String json = intent.getStringExtra(EXTRA_JSON);
         final Uri video = intent.getData();
         final String videoName = intent.getStringExtra(EXTRA_VIDEO_NAME);
+        final String audioStr = intent.getStringExtra(EXTRA_AUDIO);
+        final Uri audio = audioStr == null ? null : Uri.parse(audioStr);
 
         startForeground(ID_RUN, runNotification(0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         nm.cancel(ID_DONE);
@@ -95,9 +98,10 @@ public class VoiceService extends Service {
                         o.getString("text"),
                         o.optBoolean("fit", true),
                         video,
-                        videoName);
+                        videoName,
+                        audio);
                 Job.done(r);
-                finish("✓ تم التعليق الصوتي",
+                finish(audio != null ? "✓ تم ضبط الصوت مع الفيديو" : "✓ تم التعليق الصوتي",
                         r.videoPath != null ? "الفيديو جاهز: " + r.videoPath : "الصوت جاهز: " + r.audioPath);
             } catch (Throwable e) {
                 String m = e.getMessage() == null ? e.toString() : e.getMessage();

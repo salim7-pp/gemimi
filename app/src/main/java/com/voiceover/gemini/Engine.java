@@ -104,7 +104,9 @@ class Engine {
 
     /** keysJson: [{"key":"...","ui":0,"daily":["model",...]}, ...] بترتيب الاستعمال */
     Result run(JSONArray keysJson, String model, String voice, String style, int chunk,
-               JSONArray scenesJson, String text, boolean fit, Uri videoUri, String videoName) throws Exception {
+               JSONArray scenesJson, String text, boolean fit, Uri videoUri, String videoName,
+               Uri audioUri) throws Exception {
+        if (audioUri != null) return runWithAudio(scenesJson, text, fit, videoUri, videoName, audioUri);
         for (int i = 0; i < keysJson.length(); i++) {
             JSONObject o = keysJson.getJSONObject(i);
             String k = o.optString("key", "").trim();
@@ -152,6 +154,178 @@ class Engine {
         if (videoSec > 0) cb.log("مطابقة الصوت مع الفيديو…");
         short[] timeline = Timeline.place(audio, groups, sampleRate, videoSec, cb::log);
         cb.progress(80);
+        return finish(timeline, videoUri, videoName, "_voice_", "_voiced_");
+    }
+
+    // ------------------------------------------------------------------ ملف صوتي جاهز
+    /** ضبط ملف صوتي موجود على الفيديو، بدون Gemini وبدون أي طلب */
+    private Result runWithAudio(JSONArray scenesJson, String text, boolean fit, Uri videoUri,
+                                String videoName, Uri audioUri) throws Exception {
+        if (videoUri == null) throw new Exception("اختر الفيديو أولًا لضبط الصوت عليه.");
+        double videoSec = videoDuration(videoUri);
+        if (videoSec <= 0) throw new Exception("تعذّرت قراءة مدة الفيديو.");
+
+        cb.log("قراءة الملف الصوتي…");
+        short[] pcm = decodeAudio(audioUri);
+        cb.progress(30);
+        cb.log(String.format(Locale.US, "الصوت: %s — الفيديو: %s",
+                Timeline.mmss(pcm.length / (double) sampleRate), Timeline.mmss(videoSec)));
+
+        // إن وُجد سكريبت بمدد المشاهد: كل مشهد في وقته. وإلا: ضبط الطول الكلي
+        Timeline.Group g = new Timeline.Group();
+        if (scenesJson != null) {
+            for (int i = 0; i < scenesJson.length(); i++) {
+                JSONObject o = scenesJson.getJSONObject(i);
+                String t = o.optString("text", "").trim();
+                if (!t.isEmpty()) g.parts.add(new Timeline.Part(t, o.optDouble("sec", 0), i));
+            }
+        }
+        boolean perScene = fit && g.parts.size() > 1;
+        for (Timeline.Part p : g.parts) if (p.sec <= 0) perScene = false;
+        if (!perScene) {
+            g.parts.clear();
+            g.parts.add(new Timeline.Part("x", 0, 0));
+            cb.log(fit && text.trim().isEmpty() ? "لا يوجد سكريبت: سيُضبط طول الصوت كله ليساوي الفيديو."
+                    : "ضبط طول الصوت كله ليساوي الفيديو.");
+        } else {
+            cb.log("السكريبت فيه " + g.parts.size() + " مشهد بمدده: كل مشهد سيوضع في وقته.");
+        }
+
+        List<short[]> audio = new ArrayList<>();
+        audio.add(pcm);
+        List<Timeline.Group> groups = new ArrayList<>();
+        groups.add(g);
+        cb.log("مطابقة الصوت مع الفيديو…");
+        short[] timeline = Timeline.place(audio, groups, sampleRate, videoSec, cb::log, perScene);
+        cb.progress(80);
+        return finish(timeline, videoUri, videoName, "_audio_", "_synced_");
+    }
+
+    /** فك ترميز أي ملف صوتي (mp3, m4a, wav, ogg…) إلى PCM أحادي 24kHz */
+    private short[] decodeAudio(Uri uri) throws Exception {
+        MediaExtractor ex = new MediaExtractor();
+        ex.setDataSource(ctx, uri, null);
+        int track = -1;
+        MediaFormat fmt = null;
+        for (int i = 0; i < ex.getTrackCount(); i++) {
+            MediaFormat f = ex.getTrackFormat(i);
+            String mime = f.getString(MediaFormat.KEY_MIME);
+            if (mime != null && mime.startsWith("audio/")) {
+                track = i;
+                fmt = f;
+                break;
+            }
+        }
+        if (track < 0) throw new Exception("لم أجد صوتًا في هذا الملف.");
+        ex.selectTrack(track);
+        MediaCodec dec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME));
+        dec.configure(fmt, null, null, 0);
+        dec.start();
+
+        int rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+        int ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+        boolean isFloat = false;
+        ShortBuf mono = new ShortBuf();
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        boolean inDone = false;
+        try {
+            while (true) {
+                if (!inDone) {
+                    int ii = dec.dequeueInputBuffer(10000);
+                    if (ii >= 0) {
+                        ByteBuffer b = dec.getInputBuffer(ii);
+                        int n = ex.readSampleData(b, 0);
+                        if (n < 0) {
+                            dec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inDone = true;
+                        } else {
+                            dec.queueInputBuffer(ii, 0, n, ex.getSampleTime(), 0);
+                            ex.advance();
+                        }
+                    }
+                }
+                int oi = dec.dequeueOutputBuffer(info, 10000);
+                if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat of = dec.getOutputFormat();
+                    rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    ch = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    isFloat = of.containsKey(MediaFormat.KEY_PCM_ENCODING)
+                            && of.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT;
+                } else if (oi >= 0) {
+                    ByteBuffer ob = dec.getOutputBuffer(oi);
+                    ob.position(info.offset);
+                    ob.limit(info.offset + info.size);
+                    ob.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    if (isFloat) {
+                        java.nio.FloatBuffer fb = ob.asFloatBuffer();
+                        while (fb.remaining() >= ch) {
+                            float sum = 0;
+                            for (int c = 0; c < ch; c++) sum += fb.get();
+                            mono.add((short) Math.max(-32768, Math.min(32767, sum / ch * 32767f)));
+                        }
+                    } else {
+                        java.nio.ShortBuffer sb = ob.asShortBuffer();
+                        while (sb.remaining() >= ch) {
+                            int sum = 0;
+                            for (int c = 0; c < ch; c++) sum += sb.get();
+                            mono.add((short) (sum / ch));
+                        }
+                    }
+                    dec.releaseOutputBuffer(oi, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
+                }
+            }
+        } finally {
+            dec.stop();
+            dec.release();
+            ex.release();
+        }
+        short[] s = resample(mono.toArray(), rate, 24000);
+        sampleRate = 24000;
+        return s;
+    }
+
+    /** تحويل معدل العينات (مع تنعيم بسيط قبل التخفيض) */
+    static short[] resample(short[] in, int from, int to) {
+        if (from == to || in.length == 0) return in;
+        int outLen = (int) ((long) in.length * to / from);
+        short[] out = new short[outLen];
+        double step = from / (double) to;
+        for (int i = 0; i < outLen; i++) {
+            double pos = i * step;
+            int a = (int) pos;
+            double f = pos - a;
+            if (step > 1) {                                   // تخفيض: متوسط العينات المجاورة
+                int lo = Math.max(0, (int) (pos - step / 2)), hi = Math.min(in.length - 1, (int) (pos + step / 2));
+                long sum = 0;
+                for (int j = lo; j <= hi; j++) sum += in[j];
+                out[i] = (short) (sum / (hi - lo + 1));
+            } else {
+                int b = Math.min(in.length - 1, a + 1);
+                out[i] = (short) Math.round(in[a] * (1 - f) + in[b] * f);
+            }
+        }
+        return out;
+    }
+
+    /** مصفوفة قابلة للنمو */
+    static final class ShortBuf {
+        private short[] a = new short[1 << 16];
+        private int n = 0;
+
+        void add(short v) {
+            if (n == a.length) a = java.util.Arrays.copyOf(a, a.length * 2);
+            a[n++] = v;
+        }
+
+        short[] toArray() {
+            return java.util.Arrays.copyOf(a, n);
+        }
+    }
+
+    // ------------------------------------------------------------------ الحفظ والدمج
+    private Result finish(short[] timeline, Uri videoUri, String videoName,
+                          String audioTag, String videoTag) throws Exception {
         byte[] pcmBytes = toBytes(timeline);
 
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
@@ -165,7 +339,7 @@ class Engine {
         cb.progress(88);
 
         Result r = new Result();
-        String audioName = base + "_voice_" + stamp + ".m4a";
+        String audioName = base + audioTag + stamp + ".m4a";
         r.audio = saveToStore(m4a, audioName, "audio/mp4", false);
         r.audioPath = "Music/" + FOLDER + "/" + audioName;
         cb.log("✓ الصوت: " + r.audioPath);
@@ -174,7 +348,7 @@ class Engine {
             cb.log("دمج الصوت مع الفيديو…");
             File out = new File(cache, "voiced.mp4");
             mux(videoUri, m4a, out);
-            String videoOut = base + "_voiced_" + stamp + ".mp4";
+            String videoOut = base + videoTag + stamp + ".mp4";
             r.video = saveToStore(out, videoOut, "video/mp4", true);
             r.videoPath = "Movies/" + FOLDER + "/" + videoOut;
             cb.log("✓ الفيديو: " + r.videoPath);

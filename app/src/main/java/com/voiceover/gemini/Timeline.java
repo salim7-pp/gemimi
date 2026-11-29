@@ -214,6 +214,12 @@ final class Timeline {
      * videoSec <= 0: لا مطابقة، تُلصق الدفعات متتالية كما هي.
      */
     static short[] place(List<short[]> audio, List<Group> groups, int sr, double videoSec, Consumer<String> log) {
+        return place(audio, groups, sr, videoSec, log, true);
+    }
+
+    /** trim=false: لا نحذف الصمت في بداية الملف (ملف المستخدم قد يبدأ بمقدمة صامتة مقصودة) */
+    static short[] place(List<short[]> audio, List<Group> groups, int sr, double videoSec, Consumer<String> log,
+                         boolean trim) {
         if (videoSec <= 0) {
             int gap = (int) (GAP * sr), len = 0;
             for (short[] a : audio) len += a.length + gap;
@@ -240,7 +246,8 @@ final class Timeline {
                     units.add(new Unit(pieces.get(k), p.sec, "المشهد " + (p.scene + 1)));
                 }
             } else {
-                units.add(new Unit(trimSilence(audio.get(i), sr), g.sec(), g.label()));
+                units.add(new Unit(trim ? trimSilence(audio.get(i), sr) : audio.get(i), g.sec(),
+                        groups.size() == 1 && !secsKnown ? "الصوت كاملًا" : g.label()));
             }
         }
 
@@ -270,7 +277,7 @@ final class Timeline {
             double target = Math.max(0.4, window[i] - breath);
             double speed = natural / target;
             double used = Math.max(MIN_SPEED, Math.min(MAX_SPEED, speed));
-            short[] a = Stretch.apply(u.pcm, sr, used);
+            short[] a = stretchLong(u.pcm, sr, used);
             int want = (int) Math.round(windowStart * sr);
             int start = Math.max(want, prevEnd);
             double delay = (start - want) / (double) sr;
@@ -292,7 +299,7 @@ final class Timeline {
         } else if (late > 0) {
             log.accept("✓ الصوت بطول الفيديو (" + late + " مشهد تأخر قليلًا لأن نصه أطول من مدته)");
         } else {
-            log.accept("✓ الصوت مطابق للفيديو، كل مشهد في وقته");
+            log.accept(secsKnown ? "✓ الصوت مطابق للفيديو، كل مشهد في وقته" : "✓ طول الصوت يساوي مدة الفيديو");
         }
         short[] out = new short[len];
         for (int i = 0; i < n; i++) {
@@ -300,6 +307,33 @@ final class Timeline {
             System.arraycopy(a, 0, out, starts[i], Math.min(a.length, len - starts[i]));
         }
         return out;
+    }
+
+    /** المقاطع الطويلة تُعالج على قطع ~30 ثانية (مقطوعة عند الوقفات) حتى لا تنفد ذاكرة الهاتف */
+    static short[] stretchLong(short[] a, int sr, double speed) {
+        if (Math.abs(speed - 1.0) < 0.005) return a;
+        if (a.length <= 40 * sr) return Stretch.apply(a, sr, speed);
+        int n = (int) Math.ceil(a.length / (30.0 * sr));
+        List<Part> equal = new ArrayList<>();
+        for (int i = 0; i < n; i++) equal.add(new Part("x".repeat(100), 0, i));
+        int[] cuts = findCuts(a, sr, equal);
+        List<short[]> outs = new ArrayList<>();
+        int prev = 0, total = 0;
+        for (int k = 0; k <= cuts.length; k++) {
+            int end = k < cuts.length ? cuts[k] : a.length;
+            if (end <= prev) continue;
+            short[] o = Stretch.apply(java.util.Arrays.copyOfRange(a, prev, end), sr, speed);
+            outs.add(o);
+            total += o.length;
+            prev = end;
+        }
+        short[] res = new short[total];
+        int pos = 0;
+        for (short[] o : outs) {
+            System.arraycopy(o, 0, res, pos, o.length);
+            pos += o.length;
+        }
+        return res;
     }
 
     static String mmss(double s) {
